@@ -5,6 +5,9 @@ export interface Options {
   types?: boolean;
   components?: boolean;
   enums?: boolean;
+  /** Parse `match` expressions and statements (default true). */
+  match?: boolean;
+  records?: boolean;
   decorators?: boolean;
   earlyErrors?: boolean;
   topLevelAwait?: boolean;
@@ -75,7 +78,7 @@ export interface ScopeReport {
   undeclared: Array<{ name: string; uses: Array<{ start: number; end: number }> }>;
 }
 
-export function analyze(source: string, what: 'imports' | 'types' | 'features' | 'scope' | 'query', arg?: string, options?: Options): unknown;
+export function analyze(source: string, what: 'imports' | 'types' | 'features' | 'scope' | 'query' | 'query-source' | 'query-node', arg?: string, options?: Options): unknown;
 export function imports(source: string, options?: Options): ImportInfo[];
 export function types(source: string, options?: Options): TypeInfo[];
 export function features(source: string, options?: Options): Record<string, number>;

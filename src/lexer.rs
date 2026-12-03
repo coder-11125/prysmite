@@ -57,19 +57,18 @@ const PUNCTS: &[&str] = &[
     ":", "?", "~", "!", "+", "-", "*", "/", "%", "&", "|", "^", "=", "@", "#", "`",
 ];
 
-/// Numeric separators sit only between two digits, never after a leading `0`.
-fn valid_separators(text: &str, prefixed: bool) -> bool {
+/// Flow's message for anything the lexer can't make a token of, including unterminated literals.
+const ILLEGAL: &str = "Unexpected token ILLEGAL";
+
+/// Numeric separators sit only between two digits, never after a leading `0`. Returns the offset
+/// of the first one that doesn't.
+fn bad_separator(text: &str, prefixed: bool) -> Option<usize> {
     let b = text.as_bytes();
     if !prefixed && b.len() > 1 && b[0] == b'0' && (b[1] == b'_' || b[1].is_ascii_digit()) {
-        return false;
+        return text.find('_');
     }
     let digit = |c: u8| if prefixed { c.is_ascii_hexdigit() } else { c.is_ascii_digit() };
-    for (i, &c) in b.iter().enumerate() {
-        if c == b'_' && !(i > 0 && i + 1 < b.len() && digit(b[i - 1]) && digit(b[i + 1])) {
-            return false;
-        }
-    }
-    true
+    (0..b.len()).find(|&i| b[i] == b'_' && !(i > 0 && i + 1 < b.len() && digit(b[i - 1]) && digit(b[i + 1])))
 }
 
 pub fn is_id_start(c: char) -> bool {
@@ -100,11 +99,22 @@ pub struct Lexer<'a> {
     pub comment_types: bool,
     /// Currently inside such a comment-syntax region (ended by `*/`).
     pub in_comment_syntax: bool,
+    /// Errors in a token that is still a well-formed token (`1.5n`); the parser takes them after
+    /// each token it loads.
+    pub soft_errors: Vec<ParseError>,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str) -> Self {
-        Lexer { src, pos: 0, comments: Vec::new(), shebang_end: None, comment_types: false, in_comment_syntax: false }
+        Lexer {
+            src,
+            pos: 0,
+            comments: Vec::new(),
+            shebang_end: None,
+            comment_types: false,
+            in_comment_syntax: false,
+            soft_errors: Vec::new(),
+        }
     }
 
     fn err<T>(&self, msg: &str, pos: usize) -> PResult<T> {
@@ -184,7 +194,7 @@ impl<'a> Lexer<'a> {
                         self.pos = vs + i + terminator.len();
                         self.comments.push(Comment { kind: "Block", value: value.to_string(), start, end: self.pos });
                     }
-                    None => return self.err("Unterminated comment", start),
+                    None => return self.err(ILLEGAL, self.src.len()),
                 }
             } else {
                 break;
@@ -248,7 +258,7 @@ impl<'a> Lexer<'a> {
         }
         let Some(c) = self.cur() else {
             if self.in_comment_syntax {
-                return self.err("Unterminated comment", start);
+                return self.err(ILLEGAL, self.src.len());
             }
             return Ok(Token { tok: Tok::Eof, start, end: start, nl_before });
         };
@@ -349,7 +359,17 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-        let text = self.src[start..self.pos].to_string();
+        let mut text = self.src[start..self.pos].to_string();
+        // Like Flow, end the number before a misplaced separator: what follows lexes as an
+        // identifier, which the parser then rejects in context.
+        let prefix = matches!(text.as_bytes(), [b'0', b'x' | b'X' | b'o' | b'O' | b'b' | b'B', ..]);
+        if let Some(i) = bad_separator(&text, prefix) {
+            if !prefix || i > 2 {
+                text.truncate(i);
+                self.pos = start + i;
+                return Ok(Tok::Num(text));
+            }
+        }
         let big = self.byte_at(self.pos) == b'n';
         let prefixed = text.len() > 1
             && text.starts_with('0')
@@ -361,28 +381,32 @@ impl<'a> Lexer<'a> {
                 _ => |b| b == b'0' || b == b'1' || b == b'_',
             };
             if text.len() == 2 || !text.as_bytes()[2..].iter().copied().all(radix_ok) {
-                return self.err("Unexpected token ILLEGAL", start);
+                // Like Flow: the `0` is a number, the rest (`xg`) lexes as a name after it.
+                self.soft_errors.push(ParseError::new("Unexpected token ILLEGAL", start));
+                self.pos = start + 1;
+                return Ok(Tok::Num("0".to_string()));
             }
         }
-        if text.contains('_') && !valid_separators(&text, prefixed) {
-            return self.err("Numeric separators are not allowed here", start);
+        if prefixed && bad_separator(&text, true).is_some() {
+            return self.err(ILLEGAL, start);
         }
         if big {
             if !prefixed {
-                if text.contains('.') {
-                    return self.err("A bigint literal must be an integer", start);
-                }
                 if text.contains(['e', 'E']) {
-                    return self.err("A bigint literal cannot use exponential notation", start);
+                    self.soft_errors.push(ParseError::new("A bigint literal cannot use exponential notation", start));
+                } else if text.contains('.') {
+                    self.soft_errors.push(ParseError::new("A bigint literal must be an integer", start));
                 }
-                if text.len() > 1 && text.starts_with('0') {
-                    return self.err("Unexpected token ILLEGAL", start);
+                // A legacy octal bigint is a token; what it is called depends on where it is.
+                else if text.len() > 1 && text.starts_with('0') && !text.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                    return self.err(ILLEGAL, start);
                 }
             }
             self.pos += 1;
         }
         if self.cur().is_some_and(is_id_start) {
-            return self.err("Identifier directly after number", self.pos);
+            // The name that follows is lexed next, and the parser rejects it in context.
+            self.soft_errors.push(ParseError::new(ILLEGAL, start));
         }
         Ok(if big { Tok::BigInt(text) } else { Tok::Num(text) })
     }
@@ -399,7 +423,7 @@ impl<'a> Lexer<'a> {
         let mut out = String::new();
         loop {
             match self.cur() {
-                None => return self.err("Unterminated string constant", start),
+                None => return self.err(ILLEGAL, start + 1),
                 Some(c) if c == quote => {
                     self.pos += 1;
                     return Ok(out);
@@ -408,7 +432,7 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     self.read_escape(&mut out)?;
                 }
-                Some('\n') | Some('\r') => return self.err("Unterminated string constant", start),
+                Some('\n') | Some('\r') => return self.err(ILLEGAL, self.pos),
                 Some(c) => {
                     out.push(c);
                     self.pos += c.len_utf8();
@@ -516,7 +540,7 @@ impl<'a> Lexer<'a> {
         let mut cooked = Some(String::new());
         let (raw_end, tail) = loop {
             match self.cur() {
-                None => return self.err("Unterminated template", from),
+                None => return self.err(ILLEGAL, self.src.len()),
                 Some('`') => {
                     let e = self.pos;
                     self.pos += 1;
@@ -572,8 +596,8 @@ impl<'a> Lexer<'a> {
         let mut in_class = false;
         loop {
             match self.cur() {
-                None => return self.err("Unterminated regular expression", start),
-                Some(c) if is_nl(c) => return self.err("Unterminated regular expression", start),
+                None => return self.err("Invalid regular expression: missing /", self.pos),
+                Some(c) if is_nl(c) => return self.err("Invalid regular expression: missing /", self.pos),
                 Some('\\') => {
                     self.pos += 1;
                     if let Some(c) = self.cur() {
@@ -626,7 +650,6 @@ impl<'a> Lexer<'a> {
 
     /// JSX attribute string: no escape processing.
     pub fn read_jsx_string(&mut self) -> PResult<String> {
-        let start = self.pos;
         let q = self.cur().unwrap_or('"');
         self.pos += 1;
         let vs = self.pos;
@@ -635,7 +658,7 @@ impl<'a> Lexer<'a> {
                 self.pos = vs + i + 1;
                 Ok(self.src[vs..vs + i].to_string())
             }
-            None => self.err("Unterminated JSX string", start),
+            None => self.err(ILLEGAL, self.src.len()),
         }
     }
 

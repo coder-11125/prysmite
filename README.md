@@ -36,6 +36,7 @@ echo 'type A = number' | ./target/release/prysmite -
 | `--no-jsx` | Treat `<` as less-than rather than starting JSX |
 | `--no-types` | Plain JavaScript only: Flow type syntax is an error (`f<T>(x)` is two comparisons) |
 | `--no-components` / `--no-enums` / `--no-decorators` | Reject `component`/`hook`, `enum`, or decorators |
+| `--no-match` / `--no-records` | Switch off `match` or `record` syntax; the words stay ordinary identifiers |
 | `--top-level-await` | Parse `await` at the top level as an operator (off by default, as in Flow's parser) |
 | `--allow-return-outside-function` | Accept top-level `return` |
 | `--es-extras` | Accept syntax Flow's parser lacks: string export names, `#x in obj`, JSX elements as attribute values |
@@ -46,13 +47,15 @@ echo 'type A = number' | ./target/release/prysmite -
 | `--loc` | Add line/column `loc` to every node and comment |
 | `--tokens` | Add a `tokens` array (Keyword, Identifier, Punctuator, Numeric, String, RegularExpression, Template, JSXText, …) |
 | `--imports` / `--types` / `--features` / `--scope` | Print the file's dependencies, declared types/components/hooks, language-feature counts, or unused/undeclared names (approximate) instead of the AST |
-| `--query SELECTOR` | Print the nodes matching `Type`, `A,B`, `Type[field=value]` or `A > B` |
+| `--query SELECTOR` | Print the nodes matching `Type`, `A,B`, `*`, `Type[field]`, `Type[field=value]`, `A > B` or `A B` (descendant) |
+| `--query-output span\|source\|node` | What `--query` prints per match: type and offsets (default), those plus the matched `source` text, or the whole node |
 | `--strip-types` | Print the source with Flow types blanked out; layout is preserved, so positions and source maps still line up. Enums, components, hooks, `match` and records can't be stripped and are reported |
+| `--lower` | Like `--strip-types`, but also rewrite hooks, components, enums, `match` and records as JavaScript. Line numbers are kept; columns move on rewritten lines, so use `--source-map FILE`. Enum output needs the `flow-enums-runtime` package; a component taking `ref` becomes `React.forwardRef(...)`, so `React` must be in scope. A `match` throws if no case matches. A record becomes a frozen class, and `R {a: 1}` becomes `new R({a: 1})` |
 | `--format json\|msgpack` | JSON (default) or MessagePack output |
 | `--color auto\|always\|never` | Color diagnostics (they include one line of context and, for common mistakes, a `help:` hint) |
 | `--watch` | Re-run whenever an input file changes |
 | `-j, --jobs N` | Threads for checking directories and many files (default: all cores) |
-| `--lsp` | Run as a language server on stdio: diagnostics for every syntax error, and a document outline of declared types |
+| `--lsp` | Run as a language server on stdio: diagnostics for every syntax error, a document outline of declared types, go to definition, references, hover, folding and semantic tokens (all within one file, with full-document sync) |
 | `--config FILE`, `--no-config` | Options live in `.prysmiterc` (JSON: `{ "types": false, "maxDepth": 1000, … }`, searched from the working directory upwards); flags override it |
 | `--no-loc` | Drop `start`/`end` offsets from the output |
 | `--utf16` | Report offsets as UTF-16 code units (JavaScript string indices) instead of bytes |
@@ -81,7 +84,7 @@ assert_eq!(r.errors.len(), 1);
 ```
 
 `ParseOptions` has `jsx`, `max_depth`, `early_errors`, `types`, `components`, `enums`,
-`decorators` (all on by default, `max_depth` 2048) and the opt-ins `top_level_await`,
+`pattern_matching`, `records`, `decorators` (all on by default, `max_depth` 2048) and the opt-ins `top_level_await`,
 `allow_return_outside_function`, `es_extras`, `comment_types`, `oxc_type_rules` and `native_ranges`.
 Comment interning is `prysmite::comments::intern_comments(&mut json, src)` on the serialized tree, and
 `to_native_flavor` rewrites the npm flavor into Flow's native one (use it with `native_ranges`).
@@ -161,8 +164,10 @@ class declarations, `import`/`export` below the top level).
   crates.io; see `bindings/node/README.md`.
 - `--strip-types` output re-parses as plain JavaScript for all 891 Flow files tried from Metro and React
   Native (9 more were skipped because they use enums or components).
-- `--scope` is a lint, not a proof: type and value names share one namespace, and `eval`/`with` are not
-  modelled.
+- `--scope` keeps type and value names apart (`typeof x` reaches a value from a type), and reports unused
+  type imports and type parameters. It is still a lint, not a proof: a direct `eval` counts everything it
+  can see as used, unknown names inside `with` are not reported, and names bound by `match` patterns are
+  not tracked.
 
 ## How it works
 
@@ -177,6 +182,8 @@ class declarations, `import`/`export` below the top level).
 | `src/parser/matchrec.rs` | `match` and `record`. |
 | `src/parser/jsx.rs` | JSX, hopping between raw scanning and the normal token parser. |
 | `src/entities.rs` | HTML entity table for JSX. |
+| `src/lsp.rs`, `src/navigate.rs` | The language server, and what it answers from name resolution. |
+| `src/strip.rs`, `src/lower.rs` | Type erasure, and rewriting enums, components and hooks with a source map. |
 
 Flow's genuinely ambiguous spots are resolved by **snapshot/backtracking** (the
 parser state is cheap to copy): `(x: T): U => body` vs. a parenthesized
@@ -185,10 +192,14 @@ expression or type cast, `<T>(x) => y` vs. JSX, `f<T>(x)` vs. `f < T > (x)`,
 In `a ? (b) : c => d` the consequent is parsed with return-type annotations
 disabled so the `:` belongs to the conditional, as in Flow.
 
-Error recovery resynchronizes at statement boundaries (a `;`, a closing `}`, or
-a statement keyword that starts a line) and always makes forward progress, even
-past unlexable bytes. Statements that fail to parse are omitted from the
-partial AST.
+When recovering, the parser carries on inside a statement the way Flow does: a
+broken rule is noted; a missing token is reported and whatever is in its place
+consumed; a missing name, type or expression gets a placeholder (`null` for an
+expression, `any` for a type); and a construct the file ends inside is kept.
+Attempts that may be abandoned stay strict, so valid input parses exactly as it
+does without recovery. If errors keep coming from one place, or an error can't be
+passed, the whole statement (with its braces) is skipped and left out of the
+partial AST, and parsing resumes at the next boundary.
 
 Nesting is capped (`max_depth`) so hostile input yields a normal `ParseError`
 rather than a stack overflow. Long `else if` and operator chains are handled
@@ -230,12 +241,12 @@ These are measured against Flow's Rust parser, not claimed:
 
 | Area | Result |
 |---|---|
-| Error **messages**, first error of the 761 rejected fixtures | 442 identical (58 %). The rest differ in wording (Flow's messages are more specific in many places) |
-| Error **positions**, first error | 613 identical (81 %); 415 have message and position both identical |
-| Error **recovery**, `--recover` | The whole error list is identical for 180 of 761 rejected fixtures and the partial tree for 3: Flow keeps half-parsed statements, prysmite drops a statement that fails. Treat `--recover` output as prysmite's own |
-| **Comment interning**, `--intern-comments` | Real code (Metro and React Native, 2,715 files): 2,629 files and 98.6 % of nodes identical to Flow. Flow's 73 purpose-built fixtures (`comment_interning/`, one construct per file, comments in every possible position): 30 files and 74 % of nodes. It is a pass over the finished tree, not woven through the parser as Flow's is, so unusual positions (`declare class … extends`, decorators, JSX attributes, comments between keywords) can differ |
+| Error **messages**, first error of the 757 rejected fixtures (reference: npm `flow-parser`, or the recorded `*.tree.json`; `tools/conformance/errors-cmp.js`) | 753 identical |
+| Error **positions**, first error, same reference | 754 identical; 753 have message and position both identical |
+| Error **recovery**, `--recover`, against Flow's own parser run live on the 761 fixtures it rejects (`tools/conformance/recover-oracle.js`) | The whole error list is identical for 562 (74 %). The partial tree, comparing node shapes and ignoring ranges, comments and fields Flow writes with their default value, is identical for 487 (64 %); both are identical for 462 (61 %). Like Flow, prysmite keeps going past rule violations, missing tokens, names, types and expressions, unclosed constructs, and number, JSX, `match`, component and untyped-mode errors; some other errors (mostly decorators in odd places, bigint corner cases, import forms) still drop the statement. Treat the rest of `--recover` output as prysmite's own |
+| **Comment interning**, `--intern-comments` | Real code (the published `react-native` and `metro` 0.88.1 packages, 803 files, against Flow's own parser run live): 794 files and 99.7 % of nodes identical. Flow's 73 purpose-built fixtures (`comment_interning/`, one construct per file, comments in every possible position): 45 files identical, against Flow's own parser run live. Over all 6,217 valid fixtures: 6,140 files (98.8 %) and 28,480 of 28,724 nodes identical. It is a pass over the finished tree, not woven through the parser as Flow's is, so unusual positions (`declare class … extends`, decorators, JSX attributes, comments between keywords) can differ |
 | **Depth limits** | By design the limits differ: the library stops at 512 units (about 200 levels, safe on a 2 MiB stack), the CLI at 4096 (about 1,900 levels). Flow's Rust parser accepts about 1,000 levels but not 3,000, and the npm build overflows its stack near 1,000, so inputs between roughly 1,000 and 3,000 levels can disagree |
-| **Option combinations** | The fixtures' own combinations agree 100 % with Flow's parser (above). Combinations no fixture uses are not checked, and `--no-match`/`--no-records` switches don't exist |
+| **Option combinations** | The fixtures' own combinations agree 100 % with Flow's parser (above). Combinations no fixture uses are not checked |
 
 Mutation fuzzing: each round of fixes reveals a few more cases of the same kind (this round started from 5
 disagreements in 6,000 mutants and ended at 1 on fresh seeds: `this<T>` types, `new` as a type-parameter

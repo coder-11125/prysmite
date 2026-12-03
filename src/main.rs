@@ -23,6 +23,8 @@ OPTIONS:
         --no-components   reject `component` / `hook` declarations
         --no-decorators   reject decorators
         --no-enums        reject `enum` declarations
+        --no-match        treat `match` as an ordinary identifier
+        --no-records      reject `record` declarations and expressions
         --comment-types   parse Flow comment types (`/*: T */`, `/*:: code */`)
         --es-extras       accept syntax Flow's parser lacks (string export names, `#x in o`, `<A b=<c/> />`)
         --no-jsx      treat `<` as less-than instead of starting JSX
@@ -30,11 +32,17 @@ OPTIONS:
         --intern-comments  attach comments to nodes as leadingComments/trailingComments (as Flow does)
         --flow-native report Flow's native tree flavor (no Babel-compatible extras, native ranges)
         --strip-types print the source with Flow types blanked out (layout preserved)
+        --lower       like --strip-types, but also rewrite enums, components and hooks as
+                      JavaScript (enums need the `flow-enums-runtime` package)
+        --source-map FILE
+                      with --lower, write a source map for the output to FILE
         --imports     print the file's dependencies (import, export-from, import(), require)
         --types       print declared types, interfaces, enums, components and hooks
         --features    print how often each language feature is used
         --scope       print unused bindings and undeclared names (approximate)
-        --query SEL   print nodes matching a selector: `Type`, `A,B`, `Type[field=v]`, `A > B`
+        --query SEL   print nodes matching a selector: `Type`, `A,B`, `Type[field]`, `Type[field=v]`, `A > B`, `A B`
+        --query-output KIND
+                      what `--query` prints per match: `span` (default), `source` or `node`
         --color WHEN  color diagnostics: auto (default), always or never
         --format FMT  json (default) or msgpack output
         --watch       re-run whenever an input file changes (Ctrl-C to stop)
@@ -73,6 +81,8 @@ struct Args {
     /// `--imports`, `--types`, `--features`, `--scope` or `--query SELECTOR`: print that instead of the AST.
     analysis: Option<(String, String)>,
     strip: bool,
+    lower: bool,
+    source_map: Option<String>,
     color: Option<bool>,
     msgpack: bool,
     watch: bool,
@@ -100,6 +110,8 @@ fn parse_args() -> Result<Args, String> {
         tokens: false,
         analysis: None,
         strip: false,
+        lower: false,
+        source_map: None,
         color: None,
         msgpack: false,
         watch: false,
@@ -111,6 +123,8 @@ fn parse_args() -> Result<Args, String> {
         apply_config(&mut a, explicit)?;
     }
     let mut it = argv.into_iter();
+    let mut query_output = None;
+    let mut source_map = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -133,11 +147,23 @@ fn parse_args() -> Result<Args, String> {
             "--imports" | "--types" | "--features" | "--scope" => {
                 a.analysis = Some((arg.trim_start_matches("--").to_string(), String::new()))
             }
+            "--query-output" => match it.next().as_deref() {
+                Some(kind @ ("span" | "source" | "node")) => query_output = Some(kind.to_string()),
+                _ => return Err("`--query-output` needs `span`, `source` or `node`".into()),
+            },
             "--query" => match it.next() {
                 Some(sel) => a.analysis = Some(("query".into(), sel)),
                 None => return Err("`--query` needs a selector".into()),
             },
             "--strip-types" => a.strip = true,
+            "--lower" => {
+                a.strip = true;
+                a.lower = true;
+            }
+            "--source-map" => match it.next() {
+                Some(path) => source_map = Some(path),
+                None => return Err("`--source-map` needs a file name".into()),
+            },
             "--color" => match it.next().as_deref() {
                 Some("always") => a.color = Some(true),
                 Some("never") => a.color = Some(false),
@@ -170,6 +196,8 @@ fn parse_args() -> Result<Args, String> {
             "--no-components" => a.opts.components = false,
             "--no-decorators" => a.opts.decorators = false,
             "--no-enums" => a.opts.enums = false,
+            "--no-match" => a.opts.pattern_matching = false,
+            "--no-records" => a.opts.records = false,
             "--es-extras" => a.opts.es_extras = true,
             "--oxc-type-rules" => a.opts.oxc_type_rules = true,
             "--flow-native" => {
@@ -190,6 +218,20 @@ fn parse_args() -> Result<Args, String> {
             _ => a.inputs.push(Input::File(arg)),
         }
     }
+    if let Some(kind) = query_output {
+        match &mut a.analysis {
+            Some((what, _)) if what == "query" => {
+                if kind != "span" {
+                    *what = format!("query-{kind}");
+                }
+            }
+            _ => return Err("`--query-output` needs `--query`".into()),
+        }
+    }
+    if source_map.is_some() && (!a.lower || a.inputs.len() != 1) {
+        return Err("`--source-map` needs `--lower` and a single input".into());
+    }
+    a.source_map = source_map;
     if a.inputs.is_empty() {
         return Err("no input given (try --help)".into());
     }
@@ -199,7 +241,7 @@ fn parse_args() -> Result<Args, String> {
 /// Read `.prysmiterc` (JSON) from the working directory or the nearest parent, or from `--config`.
 /// Keys: jsx, types, components, enums, decorators, earlyErrors, topLevelAwait,
 /// allowReturnOutsideFunction, esExtras, commentTypes, oxcTypeRules, maxDepth, internComments,
-/// flowNative, utf16, loc, tokens, recover, pretty. Command-line flags override it.
+/// flowNative, utf16, loc, tokens, recover, pretty (plus match and records). Command-line flags override it.
 fn apply_config(a: &mut Args, explicit: Option<String>) -> Result<(), String> {
     let path = match explicit {
         Some(p) => Some(std::path::PathBuf::from(p)),
@@ -220,6 +262,8 @@ fn apply_config(a: &mut Args, explicit: Option<String>) -> Result<(), String> {
             "types" => a.opts.types = need_bool()?,
             "components" => a.opts.components = need_bool()?,
             "enums" => a.opts.enums = need_bool()?,
+            "match" => a.opts.pattern_matching = need_bool()?,
+            "records" => a.opts.records = need_bool()?,
             "decorators" => a.opts.decorators = need_bool()?,
             "earlyErrors" => a.opts.early_errors = need_bool()?,
             "topLevelAwait" => a.opts.top_level_await = need_bool()?,
@@ -508,7 +552,22 @@ fn print_ast(out: &mut impl Write, ast: &prysmite::Node, src: &str, args: &Args,
     let header = if MSGPACK.load(std::sync::atomic::Ordering::Relaxed) { None } else { header };
     let json = to_json(ast);
     if args.strip {
-        let r = prysmite::strip::strip_types(src, &json);
+        let r = if args.lower {
+            let source_name = header.unwrap_or(match args.inputs.first() {
+                Some(Input::File(path)) => path.as_str(),
+                _ => "<input>",
+            });
+            let l = prysmite::lower::lower(src, &json, source_name);
+            if let Some(path) = &args.source_map {
+                if let Err(e) = std::fs::write(path, l.source_map.to_string()) {
+                    eprintln!("prysmite: cannot write `{path}`: {e}");
+                    std::process::exit(2);
+                }
+            }
+            prysmite::strip::Stripped { code: l.code, unsupported: l.unsupported }
+        } else {
+            prysmite::strip::strip_types(src, &json)
+        };
         for u in &r.unsupported {
             let (line, col) = prysmite::error::line_col(src, u.start);
             eprintln!(
@@ -532,7 +591,7 @@ fn print_ast(out: &mut impl Write, ast: &prysmite::Node, src: &str, args: &Args,
         return;
     }
     if let Some((what, arg)) = &args.analysis {
-        let result = match prysmite::api::analyze(&json, what, arg) {
+        let result = match prysmite::api::analyze(&json, src, what, arg) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("prysmite: {e}");

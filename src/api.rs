@@ -66,6 +66,8 @@ impl Request {
                 "types" => r.parse.types = b()?,
                 "components" => r.parse.components = b()?,
                 "enums" => r.parse.enums = b()?,
+                "match" => r.parse.pattern_matching = b()?,
+                "records" => r.parse.records = b()?,
                 "decorators" => r.parse.decorators = b()?,
                 "earlyErrors" => r.parse.early_errors = b()?,
                 "topLevelAwait" => r.parse.top_level_await = b()?,
@@ -150,15 +152,17 @@ pub fn parse(src: &str, req: &Request) -> Outcome {
     }
 }
 
-/// Run an analysis (`imports`, `types`, `features`, `scope` or `query` with a selector) on a tree
-/// with byte offsets.
-pub fn analyze(tree: &Value, what: &str, arg: &str) -> Result<Value, String> {
+/// Run an analysis (`imports`, `types`, `features`, `scope`, or `query`, `query-source` and
+/// `query-node` with a selector) on a tree with byte offsets, parsed from `src`.
+pub fn analyze(tree: &Value, src: &str, what: &str, arg: &str) -> Result<Value, String> {
     Ok(match what {
         "imports" => json!(analysis::imports(tree)),
         "types" => json!(analysis::types(tree)),
         "features" => json!(analysis::features(tree)),
         "scope" => analysis::scope(tree),
         "query" => json!(analysis::query(tree, arg)?),
+        "query-source" => json!(analysis::query_source(tree, src, arg)?),
+        "query-node" => json!(analysis::query_nodes(tree, arg)?),
         other => return Err(format!("unknown analysis `{other}`")),
     })
 }

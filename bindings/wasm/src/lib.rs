@@ -38,7 +38,8 @@ pub fn parse(source: &str, options: &str) -> String {
         .to_string()
 }
 
-/// Run an analysis: `imports`, `types`, `features`, `scope` or `query` (with `arg` the selector).
+/// Run an analysis: `imports`, `types`, `features`, `scope`, or `query`, `query-source` or
+/// `query-node` (with `arg` the selector).
 #[wasm_bindgen]
 pub fn analyze(source: &str, what: &str, arg: &str, options: &str) -> String {
     let mut req = match request(options) {
@@ -52,7 +53,7 @@ pub fn analyze(source: &str, what: &str, arg: &str, options: &str) -> String {
     let Some(tree) = out.ast else {
         return json!({ "diagnostics": out.diagnostics.iter().map(|d| d.to_json()).collect::<Vec<_>>() }).to_string();
     };
-    match api::analyze(&tree, what, arg) {
+    match api::analyze(&tree, source, what, arg) {
         Ok(mut result) => {
             if want_loc {
                 prysmite::loc::add_locations(&mut result, source);

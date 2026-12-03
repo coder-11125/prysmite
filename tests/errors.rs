@@ -62,11 +62,11 @@ fn const_and_destructuring_need_initializers() {
 
 #[test]
 fn for_in_of_initializers() {
-    rejects("for (let x = 1 of xs) {}", "Initializers are not allowed");
-    rejects("for (const x = 1 in o) {}", "Initializers are not allowed");
+    rejects("for (let x = 1 of xs) {}", "Invalid left-hand side in for-");
+    rejects("for (const x = 1 in o) {}", "Invalid left-hand side in for-");
     rejects("for (var a, b of xs) {}", "single binding");
-    // The legacy sloppy-mode `for (var x = 1 in o)` form is tolerated.
-    ok("for (var x = 1 in o) {}");
+    // Flow rejects the legacy sloppy-mode form too (checked against flow-parser 0.342).
+    rejects("for (var x = 1 in o) {}", "Invalid left-hand side in for-in");
 }
 
 #[test]
@@ -79,9 +79,9 @@ fn accessors_and_constructors() {
     rejects("({ set x() {} })", "Setter should have exactly one parameter");
     rejects("class A { async constructor() {} }", "Constructor can't be an async function");
     rejects("class A { *constructor() {} }", "Constructor can't be a generator");
-    rejects("class A { get constructor() {} }", "get/set modifier");
+    rejects("class A { get constructor() {} }", "can't be an accessor");
     rejects("class A { constructor = 1 }", "fields named `constructor`");
-    rejects("class A { static prototype() {} }", "static property named `prototype`");
+    rejects("class A { static prototype() {} }", "may not have static methods named `prototype`");
     ok("class A { get x() { return 1 } set x(v) {} static constructor() {} static x = 1 }");
     ok("({ get x() { return 1 }, set x(v) {} })");
 }
@@ -211,8 +211,10 @@ fn names(program: &Value) -> Vec<String> {
 #[test]
 fn recovery_collects_every_error_and_keeps_good_statements() {
     let (p, errs) = recover("a = 1;\nb = ;\nc = 3;\nd = (;\ne = 5;\n");
-    assert_eq!(errs.len(), 2, "{errs:?}");
-    assert_eq!(names(&p), ["a", "c", "e"]);
+    // As in Flow: a missing expression becomes `null`, and the statement stays.
+    assert_eq!(errs, ["Unexpected token `;`", "Unexpected token `;`", "Unexpected token `;`, expected the token `)`"]);
+    assert_eq!(names(&p), ["a", "b", "c", "d", "e"]);
+    assert_eq!(p["body"][1]["expression"]["right"]["type"], "Literal");
 }
 
 #[test]
@@ -221,7 +223,7 @@ fn recovery_inside_blocks_and_functions() {
     assert_eq!(errs.len(), 1, "{errs:?}");
     let f = &p["body"][0];
     assert_eq!(f["type"], "FunctionDeclaration");
-    assert_eq!(f["body"]["body"].as_array().unwrap().len(), 1);
+    assert_eq!(f["body"]["body"].as_array().unwrap().len(), 2);
     assert_eq!(names(&p), ["f", "z"]);
 }
 
@@ -241,7 +243,23 @@ fn recovery_handles_lexer_errors_and_eof() {
 fn recovery_reports_early_errors_too() {
     let (p, errs) = recover("break;\nconst x;\nok = 1;");
     assert_eq!(errs.len(), 2, "{errs:?}");
-    assert_eq!(names(&p), ["ok"]);
+    // The syntax is fine, so both statements stay in the tree, as in Flow.
+    assert_eq!(names(&p), ["x", "ok"]);
+    assert_eq!(p["body"][0]["type"], "BreakStatement");
+}
+
+#[test]
+fn recovery_keeps_statements_that_only_miss_a_semicolon() {
+    let (p, errs) = recover("x = 1 y = 2;\nvar z = 3 w = 4;");
+    assert_eq!(errs.len(), 2, "{errs:?}");
+    assert_eq!(names(&p), ["x", "y", "z", "w"]);
+}
+
+#[test]
+fn recovery_drops_errors_from_abandoned_attempts() {
+    // Each of these is only parsed correctly after backtracking, so nothing may be reported.
+    let (_, errs) = recover("f<T>(x);\na < b > c;\n(x: number): string => x;\nlet y = a ? (b) : c => d : e;");
+    assert!(errs.is_empty(), "{errs:?}");
 }
 
 #[test]
@@ -356,4 +374,73 @@ fn default_depth_limit_is_safe_on_a_small_stack() {
         })
         .unwrap();
     h.join().unwrap();
+}
+
+#[test]
+fn recovery_keeps_partial_nodes() {
+    // A missing token is reported, and whatever is in its place is consumed.
+    let (p, errs) = recover("type T = [foo string];\nok = 1;");
+    assert_eq!(errs, ["Unexpected token `string`, expected the token `,`"]);
+    assert_eq!(p["body"][0]["right"]["elementTypes"].as_array().unwrap().len(), 1);
+    assert_eq!(names(&p), ["T", "ok"]);
+    // Missing types and names get placeholders; unclosed constructs are kept.
+    let (p, errs) = recover("type K = keyof;");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(p["body"][0]["right"]["argument"]["type"], "AnyTypeAnnotation");
+    let (p, _) = recover("class A { m() {}");
+    assert_eq!(p["body"][0]["body"]["body"].as_array().unwrap().len(), 1);
+    // A statement that still can't be read goes with its braces, so nothing is left over.
+    let (_, errs) = recover("enum E of [] {\n  A\n}\nok = 1;");
+    assert!(!errs.iter().any(|e| e == "Unexpected token `}`"), "{errs:?}");
+}
+
+#[test]
+fn recovery_keeps_more_of_what_flow_keeps() {
+    // A bigint with a fraction is a number token with an error.
+    let (p, errs) = recover("1.5n;\nok = 1;");
+    assert_eq!(errs, ["A bigint literal must be an integer"]);
+    assert_eq!(p["body"].as_array().unwrap().len(), 2);
+    // A name glued to a number is a separate name after it.
+    let (p, errs) = recover("100nhello;\nok = 1;");
+    assert_eq!(errs.len(), 2, "{errs:?}");
+    assert_eq!(p["body"].as_array().unwrap().len(), 3);
+    // An opening tag that never ends is kept as far as it got.
+    let (p, errs) = recover("<C x=\"a\"\n");
+    assert_eq!(errs, ["Unexpected end of input, expected the token `>`"]);
+    assert_eq!(p["body"][0]["expression"]["type"], "JSXElement");
+    // A missing separator between object type members is reported, and the next member is read.
+    let (p, errs) = recover("type T = {\n  a: number\n  b: string\n};");
+    assert_eq!(errs, ["Unexpected identifier, expected the token `,`"]);
+    assert_eq!(p["body"][0]["right"]["properties"].as_array().unwrap().len(), 2);
+    // `:` after component parameters is read as `renders`.
+    let (p, errs) = recover("component Foo(): number {}");
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(p["body"][0]["rendersType"]["type"], "TypeOperator");
+    // Type syntax in an untyped file is reported and read as types.
+    let opts = ParseOptions { types: false, ..ParseOptions::default() };
+    let r = prysmite::parse_recovering("value!;\nok = 1;", &opts);
+    assert_eq!(r.errors.len(), 1);
+    // An unclosed `match` keeps its cases.
+    let (p, _) = recover("match (a) {\n  1 => {}\n");
+    assert_eq!(p["body"][0]["cases"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn recovery_terminates_on_junk() {
+    for src in [
+        "(((((((((",
+        "[[[[,,,,",
+        "{{{{{{{{",
+        "<<<<<<<<",
+        "class A {{{{ @@@@",
+        "f(a b c d e f g h)",
+        "type T = {{{{|||",
+        "enum E { ; ; ; ",
+        "x = ] ] ] ]",
+        "import { , , , from",
+        "match (x) { ??? ",
+    ] {
+        let (_, errs) = recover(src);
+        assert!(!errs.is_empty() && errs.len() < 100, "{src}: {errs:?}");
+    }
 }

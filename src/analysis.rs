@@ -163,65 +163,167 @@ pub fn features(ast: &Value) -> BTreeMap<&'static str, usize> {
 
 // ───────────────────────────── queries ─────────────────────────────
 
-/// Find nodes by selector: `Type`, `A,B` (either), `Type[field=value]` (a field equal to a string,
-/// number or boolean) and `A > B` (B directly inside A). Returns `{type, start, end}` per match.
-pub fn query(ast: &Value, selector: &str) -> Result<Vec<Value>, String> {
-    struct Step {
-        types: Vec<String>,
-        filters: Vec<(String, String)>,
+/// One compound selector: `A,B[field=value]`. No types means any type.
+struct Step {
+    types: Vec<String>,
+    /// `(field, Some(value))` compares the field; `(field, None)` only asks that it is there.
+    filters: Vec<(String, Option<String>)>,
+    /// How this step relates to the one before it: `A > B` (true) or `A B` (false).
+    child: bool,
+}
+
+/// Parse one `[field]` or `[field=value]` filter, given the text after its `[`. Returns the filter
+/// and the rest.
+fn parse_filter(s: &str) -> Option<((String, Option<String>), &str)> {
+    let end = s.find(['=', ']'])?;
+    let field = s[..end].trim();
+    if field.is_empty() || !field.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return None;
     }
-    fn parse_step(s: &str) -> Result<Step, String> {
-        let s = s.trim();
-        let (names, rest) = match s.find('[') {
-            Some(i) => (&s[..i], &s[i..]),
-            None => (s, ""),
-        };
-        let types: Vec<String> =
-            names.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty() && t != "*").collect();
-        let mut filters = Vec::new();
-        let mut r = rest;
-        while let Some(stripped) = r.strip_prefix('[') {
-            let end = stripped.find(']').ok_or_else(|| format!("unclosed `[` in selector `{s}`"))?;
-            let (k, v) = stripped[..end].split_once('=').ok_or_else(|| format!("expected `field=value` in `{s}`"))?;
-            filters.push((k.trim().to_string(), v.trim().trim_matches('"').trim_matches('\'').to_string()));
-            r = &stripped[end + 1..];
-        }
-        if !r.is_empty() {
-            return Err(format!("cannot parse selector `{s}`"));
-        }
-        Ok(Step { types, filters })
+    let rest = &s[end + 1..];
+    if s.as_bytes()[end] == b']' {
+        return Some(((field.to_string(), None), rest));
     }
-    let steps: Vec<Step> = selector.split('>').map(parse_step).collect::<Result<_, _>>()?;
-    let matches = |step: &Step, n: &Value| -> bool {
-        (step.types.is_empty() || step.types.iter().any(|t| t == kind(n)))
-            && step.filters.iter().all(|(k, v)| match n.get(k) {
-                Some(Value::String(s)) => s == v,
-                Some(Value::Number(x)) => x.to_string() == *v,
-                Some(Value::Bool(b)) => b.to_string() == *v,
-                Some(Value::Null) => v == "null",
-                _ => false,
-            })
+    let rest = rest.trim_start();
+    let (value, rest) = match rest.chars().next() {
+        // A quoted value may contain `]`, `>` and spaces.
+        Some(q @ ('"' | '\'')) => {
+            let (value, rest) = rest[1..].split_once(q)?;
+            (value, rest.trim_start().strip_prefix(']')?)
+        }
+        _ => {
+            let (value, rest) = rest.split_once(']')?;
+            (value.trim_end(), rest)
+        }
     };
-    let mut out = Vec::new();
-    walk(ast, &mut |n: &Value, anc: &[&Value]| {
-        let last = steps.len() - 1;
-        if !matches(&steps[last], n) {
-            return;
-        }
-        // Each earlier step must match the next-closest ancestor, in order (direct parents).
-        let mut ok = true;
-        for (i, step) in steps[..last].iter().enumerate().rev() {
-            let depth = last - i;
-            match anc.len().checked_sub(depth).and_then(|j| anc.get(j)) {
-                Some(p) if matches(step, p) => {}
-                _ => {
-                    ok = false;
-                    break;
+    Some(((field.to_string(), Some(value.to_string())), rest))
+}
+
+fn parse_selector(selector: &str) -> Result<Vec<Step>, String> {
+    let error = || format!("cannot parse selector `{selector}`");
+    let mut steps = Vec::new();
+    let mut rest = selector.trim();
+    let mut child = false;
+    loop {
+        // Type names: `*`, or one or more names separated by `,`.
+        let mut types = Vec::new();
+        let mut any = false;
+        loop {
+            if let Some(r) = rest.strip_prefix('*') {
+                any = true;
+                rest = r;
+            } else {
+                let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
+                if end > 0 {
+                    types.push(rest[..end].to_string());
+                    rest = &rest[end..];
+                } else if !types.is_empty() || !rest.starts_with('[') {
+                    return Err(error());
                 }
             }
+            match rest.trim_start().strip_prefix(',') {
+                Some(r) => rest = r.trim_start(),
+                None => break,
+            }
         }
-        if ok {
-            out.push(json!({ "type": kind(n), "start": n["start"], "end": n["end"] }));
+        if any {
+            types.clear();
+        }
+        let mut filters = Vec::new();
+        while let Some(r) = rest.strip_prefix('[') {
+            let (filter, r) =
+                parse_filter(r).ok_or_else(|| format!("expected `[field]` or `[field=value]` in `{selector}`"))?;
+            filters.push(filter);
+            rest = r;
+        }
+        steps.push(Step { types, filters, child });
+        if rest.is_empty() {
+            return Ok(steps);
+        }
+        let next = rest.trim_start();
+        (child, rest) = match next.strip_prefix('>') {
+            Some(r) => (true, r.trim_start()),
+            // Whitespace alone is the descendant combinator.
+            None if next.len() < rest.len() => (false, next),
+            None => return Err(error()),
+        };
+    }
+}
+
+impl Step {
+    fn matches(&self, n: &Value) -> bool {
+        (self.types.is_empty() || self.types.iter().any(|t| t == kind(n)))
+            && self.filters.iter().all(|(field, wanted)| {
+                let found = n.get(field);
+                match wanted {
+                    // Present means it holds something: not `null`, `false` or an empty list.
+                    None => match found {
+                        None | Some(Value::Null | Value::Bool(false)) => false,
+                        Some(Value::Array(a)) => !a.is_empty(),
+                        Some(_) => true,
+                    },
+                    Some(v) => match found {
+                        Some(Value::String(s)) => s == v,
+                        Some(Value::Number(x)) => x.to_string() == *v,
+                        Some(Value::Bool(b)) => b.to_string() == *v,
+                        Some(Value::Null) => v == "null",
+                        _ => false,
+                    },
+                }
+            })
+    }
+}
+
+/// Whether `ancestors` (root first) satisfy every step before the last one.
+fn ancestors_match(steps: &[Step], ancestors: &[&Value]) -> bool {
+    // `at[i]`: the steps matched so far can end with the leftmost of them at ancestor depth `i`.
+    // Tracking every such depth avoids backtracking, so deep trees stay linear per step.
+    let mut at = vec![false; ancestors.len() + 1];
+    at[ancestors.len()] = true;
+    for pair in steps.windows(2).rev() {
+        let (step, child) = (&pair[0], pair[1].child);
+        let mut next = vec![false; at.len()];
+        let mut below = false;
+        for i in (0..ancestors.len()).rev() {
+            below |= at[i + 1];
+            next[i] = (if child { at[i + 1] } else { below }) && step.matches(ancestors[i]);
+        }
+        if !next.contains(&true) {
+            return false;
+        }
+        at = next;
+    }
+    true
+}
+
+/// Find nodes by selector: `Type`, `A,B` (either), `*` (any), `Type[field]` (a field that holds
+/// something), `Type[field=value]` (a field equal to a string, number or boolean), `A > B`
+/// (B directly inside A) and `A B` (B anywhere inside A). Returns `{type, start, end}` per match.
+pub fn query(ast: &Value, selector: &str) -> Result<Vec<Value>, String> {
+    select(ast, selector, |n| json!({ "type": kind(n), "start": n["start"], "end": n["end"] }))
+}
+
+/// Like [`query`], but each match is the whole node with everything below it.
+pub fn query_nodes(ast: &Value, selector: &str) -> Result<Vec<Value>, String> {
+    select(ast, selector, Value::clone)
+}
+
+/// Like [`query`], with the text of each match as `source`. `src` is what the tree was parsed from.
+pub fn query_source(ast: &Value, src: &str, selector: &str) -> Result<Vec<Value>, String> {
+    select(ast, selector, |n| {
+        let offset = |key: &str| n[key].as_u64().map(|v| v as usize);
+        let text = offset("start").zip(offset("end")).and_then(|(s, e)| src.get(s..e));
+        json!({ "type": kind(n), "start": n["start"], "end": n["end"], "source": text })
+    })
+}
+
+fn select(ast: &Value, selector: &str, mut result: impl FnMut(&Value) -> Value) -> Result<Vec<Value>, String> {
+    let steps = parse_selector(selector)?;
+    let (last, _) = steps.split_last().ok_or("empty selector")?;
+    let mut out = Vec::new();
+    walk(ast, &mut |n: &Value, anc: &[&Value]| {
+        if last.matches(n) && ancestors_match(&steps, anc) {
+            out.push(result(n));
         }
     });
     Ok(out)
@@ -229,34 +331,78 @@ pub fn query(ast: &Value, selector: &str) -> Result<Vec<Value>, String> {
 
 // ───────────────────────────── scope check ─────────────────────────────
 
-/// An approximate scope analysis. Reports bindings that are never used and names that are used but
-/// never declared (globals). Type and value names share one namespace, and `eval`/`with` are not
-/// modelled, so treat the result as a lint, not a proof.
-pub fn scope(ast: &Value) -> Value {
-    struct Binding {
-        name: String,
-        kind: &'static str,
-        span: Value,
-        used: bool,
-        /// Exported or part of a declaration the file exports.
-        exported: bool,
+/// The two worlds a Flow name can live in. A class, an enum or a value import is in both; a type
+/// alias only in types; a `const` only in values (`typeof x` is how a type reaches it).
+const VALUE: u8 = 1;
+const TYPE: u8 = 2;
+const BOTH: u8 = VALUE | TYPE;
+const NAMESPACES: [u8; 2] = [VALUE, TYPE];
+
+/// A declared name and every place that refers to it. Spans are `{start, end}` byte offsets.
+pub struct Binding {
+    pub name: String,
+    /// `const`, `let`, `var`, `function`, `parameter`, `class`, `import`, `type import`, `type`,
+    /// `type parameter`, `enum`, ...
+    pub kind: &'static str,
+    pub span: Value,
+    /// Where it can be referred to: [`VALUE`], [`TYPE`] or both.
+    namespaces: u8,
+    pub references: Vec<Value>,
+    /// Visible outside the file, or not something to report when unused.
+    pub exported: bool,
+    used: bool,
+}
+
+impl Binding {
+    pub fn is_type(&self) -> bool {
+        self.namespaces & TYPE != 0
     }
+
+    pub fn is_value(&self) -> bool {
+        self.namespaces & VALUE != 0
+    }
+}
+
+/// Which declaration every name in a file refers to.
+pub struct Resolution {
+    pub bindings: Vec<Binding>,
+    /// Names with no declaration in the file, with their uses (globals included).
+    pub undeclared: BTreeMap<String, Vec<Value>>,
+}
+
+/// An approximate scope analysis, with separate namespaces for types and values. Reports bindings
+/// that are never used and names that are used but never declared (globals). A direct `eval` makes
+/// everything it can see count as used, and unknown names inside `with` are not reported. It is
+/// still a lint, not a proof.
+pub fn resolve(ast: &Value) -> Resolution {
     #[derive(Default)]
     struct Scope {
         parent: Option<usize>,
         function: bool,
-        names: HashMap<String, usize>,
+        /// Value names and type names.
+        names: [HashMap<String, usize>; 2],
+    }
+    struct Use {
+        scope: usize,
+        name: String,
+        span: Value,
+        /// The namespaces to search; a binding in either satisfies it.
+        namespaces: u8,
+        in_with: bool,
     }
     struct Ctx {
         scopes: Vec<Scope>,
         bindings: Vec<Binding>,
-        undeclared: BTreeMap<String, Vec<Value>>,
-        /// (scope, name, span) uses to resolve once everything is declared.
-        uses: Vec<(usize, String, Value)>,
+        /// Uses to resolve once everything is declared.
+        uses: Vec<Use>,
+        /// Identifiers that name a declaration, which are not references.
+        declarations: HashSet<(u64, u64)>,
+        evals: Vec<usize>,
+        with_depth: usize,
     }
     impl Ctx {
         fn push(&mut self, parent: usize, function: bool) -> usize {
-            self.scopes.push(Scope { parent: Some(parent), function, names: HashMap::new() });
+            self.scopes.push(Scope { parent: Some(parent), function, ..Scope::default() });
             self.scopes.len() - 1
         }
         fn function_scope(&self, mut s: usize) -> usize {
@@ -270,12 +416,57 @@ pub fn scope(ast: &Value) -> Value {
         }
         fn declare(&mut self, scope: usize, name: &str, kind: &'static str, sp: Value, exported: bool) {
             let target = if kind == "var" { self.function_scope(scope) } else { scope };
-            if self.scopes[target].names.contains_key(name) {
+            self.declarations.insert(key(&sp));
+            let wanted = namespaces_of(kind);
+            let free = NAMESPACES
+                .iter()
+                .enumerate()
+                .filter(|(i, bit)| wanted & *bit != 0 && !self.scopes[target].names[*i].contains_key(name))
+                .fold(0, |mask, (_, bit)| mask | bit);
+            if free == 0 {
                 return;
             }
-            self.bindings.push(Binding { name: name.into(), kind, span: sp, used: false, exported });
+            self.bindings.push(Binding {
+                name: name.into(),
+                kind,
+                span: sp,
+                namespaces: free,
+                references: Vec::new(),
+                exported,
+                used: false,
+            });
             let id = self.bindings.len() - 1;
-            self.scopes[target].names.insert(name.into(), id);
+            for (i, bit) in NAMESPACES.iter().enumerate() {
+                if free & bit != 0 {
+                    self.scopes[target].names[i].insert(name.into(), id);
+                }
+            }
+        }
+        fn reference(&mut self, scope: usize, name: &str, sp: Value, namespaces: u8) {
+            let in_with = self.with_depth > 0;
+            self.uses.push(Use { scope, name: name.into(), span: sp, namespaces, in_with });
+        }
+        /// The name in a type position: `T`, or the leftmost part of `ns.T`, which may be a
+        /// namespace imported either way.
+        fn type_reference(&mut self, scope: usize, id: &Value) {
+            let mut leftmost = id;
+            while kind(leftmost) == "QualifiedTypeIdentifier" {
+                leftmost = &leftmost["qualification"];
+            }
+            let namespaces = if kind(id) == "QualifiedTypeIdentifier" { BOTH } else { TYPE };
+            if let Some(n) = name_of(leftmost) {
+                self.reference(scope, n, span(leftmost), namespaces);
+            }
+        }
+    }
+    fn key(sp: &Value) -> (u64, u64) {
+        (sp["start"].as_u64().unwrap_or(0), sp["end"].as_u64().unwrap_or(0))
+    }
+    fn namespaces_of(kind: &str) -> u8 {
+        match kind {
+            "type" | "type import" | "type parameter" => TYPE,
+            "class" | "enum" | "record" | "component" | "namespace" | "import" => BOTH,
+            _ => VALUE,
         }
     }
     /// Names bound by a pattern.
@@ -308,6 +499,54 @@ pub fn scope(ast: &Value) -> Value {
                 }
                 let t = kind(v);
                 match t {
+                    "GenericTypeAnnotation" | "InterfaceExtends" | "ClassImplements" => {
+                        cx.type_reference(scope, &v["id"]);
+                        for (k, c) in m {
+                            if k != "id" {
+                                visit(c, scope, cx);
+                            }
+                        }
+                    }
+                    // `infer U` and the `K` of a mapped type declare names for the type around them.
+                    "InferTypeAnnotation" | "ObjectTypeMappedTypeProperty" => {
+                        let field = if t == "InferTypeAnnotation" { "typeParameter" } else { "keyTparam" };
+                        let parameter = &v[field];
+                        if let Some(n) = parameter["name"].as_str() {
+                            cx.declare(scope, n, "type parameter", span(parameter), true);
+                        }
+                        m.values().for_each(|c| visit(c, scope, cx));
+                    }
+                    // Member names, not references.
+                    "MetaProperty" => {}
+                    "EnumDefaultedMember"
+                    | "EnumStringMember"
+                    | "EnumNumberMember"
+                    | "EnumBooleanMember"
+                    | "EnumBigIntMember" => {}
+                    "JSXMemberExpression" => visit(&v["object"], scope, cx),
+                    "CallExpression" => {
+                        if name_of(&v["callee"]) == Some("eval") {
+                            cx.evals.push(scope);
+                        }
+                        m.values().for_each(|c| visit(c, scope, cx));
+                    }
+                    "WithStatement" => {
+                        visit(&v["object"], scope, cx);
+                        cx.with_depth += 1;
+                        visit(&v["body"], scope, cx);
+                        cx.with_depth -= 1;
+                    }
+                    "DeclareModule" | "DeclareNamespace" => {
+                        // The body keeps its own `var`s, and everything in it is for other files.
+                        let s = cx.push(scope, true);
+                        hoist(&v["body"]["body"], s, cx);
+                        let ambient: Vec<usize> =
+                            cx.scopes[s].names.iter().flat_map(|names| names.values().copied()).collect();
+                        for b in ambient {
+                            cx.bindings[b].exported = true;
+                        }
+                        visit(&v["body"]["body"], s, cx);
+                    }
                     "Program" => {
                         hoist(&v["body"], scope, cx);
                         visit(&v["body"], scope, cx);
@@ -426,14 +665,26 @@ pub fn scope(ast: &Value) -> Value {
                         visit(&v["typeAnnotation"], scope, cx);
                     }
                     "ObjectTypeIndexer" => {
-                        for k in ["key", "value", "variance"] {
+                        // `[k]: T` may be an indexer by the type `k` or a property keyed by the value `k`.
+                        let ambiguous = v["id"].is_null()
+                            && kind(&v["key"]) == "GenericTypeAnnotation"
+                            && v["key"]["typeParameters"].is_null()
+                            && name_of(&v["key"]["id"]).is_some();
+                        if ambiguous {
+                            let id = &v["key"]["id"];
+                            if let Some(n) = name_of(id) {
+                                cx.reference(scope, n, span(id), BOTH);
+                            }
+                        }
+                        for k in &["key", "value", "variance"][usize::from(ambiguous)..] {
+                            let k = *k;
                             visit(&v[k], scope, cx);
                         }
                     }
                     "TypeParameterDeclaration" => {
                         for p in v["params"].as_array().into_iter().flatten() {
                             if let Some(n) = p["name"].as_str() {
-                                cx.declare(scope, n, "type parameter", span(p), true);
+                                cx.declare(scope, n, "type parameter", span(p), false);
                             }
                             for k in ["bound", "default"] {
                                 visit(&p[k], scope, cx);
@@ -467,7 +718,8 @@ pub fn scope(ast: &Value) -> Value {
                     }
                     "ExportSpecifier" => {
                         if let Some(n) = name_of(&v["local"]) {
-                            cx.uses.push((scope, n.to_string(), span(&v["local"])));
+                            let namespaces = if v["exportKind"] == "type" { TYPE } else { BOTH };
+                            cx.reference(scope, n, span(&v["local"]), namespaces);
                         }
                     }
                     "QualifiedTypeIdentifier" | "QualifiedTypeofIdentifier" => {
@@ -480,7 +732,7 @@ pub fn scope(ast: &Value) -> Value {
                     }
                     "Identifier" => {
                         if let Some(n) = v["name"].as_str() {
-                            cx.uses.push((scope, n.to_string(), span(v)));
+                            cx.reference(scope, n, span(v), VALUE);
                         }
                         // Annotations are children of the identifier node.
                         if let Some(a) = v.get("typeAnnotation") {
@@ -491,7 +743,7 @@ pub fn scope(ast: &Value) -> Value {
                         // Lowercase JSX names are intrinsic elements, not references.
                         if let Some(n) = v["name"].as_str() {
                             if n.chars().next().is_some_and(|c| c.is_uppercase()) {
-                                cx.uses.push((scope, n.to_string(), span(v)));
+                                cx.reference(scope, n, span(v), VALUE);
                             }
                         }
                     }
@@ -503,8 +755,10 @@ pub fn scope(ast: &Value) -> Value {
                             let mut names = Vec::new();
                             declared_names(decl, &mut names);
                             for (n, _) in names {
-                                if let Some(&b) = cx.scopes[scope].names.get(&n) {
-                                    cx.bindings[b].exported = true;
+                                for i in 0..NAMESPACES.len() {
+                                    if let Some(&b) = cx.scopes[scope].names[i].get(&n) {
+                                        cx.bindings[b].exported = true;
+                                    }
                                 }
                             }
                             visit(decl, scope, cx);
@@ -533,7 +787,7 @@ pub fn scope(ast: &Value) -> Value {
     /// Declare the names a statement list introduces in `scope`.
     fn declared_names(s: &Value, out: &mut Vec<(String, Value)>) {
         match kind(s) {
-            "VariableDeclaration" => {
+            "VariableDeclaration" | "DeclareVariable" => {
                 for d in s["declarations"].as_array().into_iter().flatten() {
                     pattern_names(&d["id"], out);
                 }
@@ -548,14 +802,15 @@ pub fn scope(ast: &Value) -> Value {
             | "HookDeclaration"
             | "DeclareFunction"
             | "DeclareClass"
-            | "DeclareVariable"
             | "DeclareTypeAlias"
             | "DeclareOpaqueType"
             | "DeclareInterface"
             | "DeclareEnum"
             | "DeclareComponent"
             | "DeclareHook"
-            | "RecordDeclaration" => {
+            | "RecordDeclaration"
+            | "DeclareNamespace"
+            | "ImportEqualsDeclaration" => {
                 if let Some(n) = name_of(&s["id"]) {
                     out.push((n.into(), span(&s["id"])));
                 }
@@ -574,7 +829,13 @@ pub fn scope(ast: &Value) -> Value {
             if kind(st) == "ImportDeclaration" {
                 for sp in st["specifiers"].as_array().into_iter().flatten() {
                     if let Some(n) = name_of(&sp["local"]) {
-                        cx.declare(scope, n, "import", span(&sp["local"]), false);
+                        let is_type = |k: &Value| matches!(k.as_str(), Some("type" | "typeof"));
+                        let what = if is_type(&st["importKind"]) || is_type(&sp["importKind"]) {
+                            "type import"
+                        } else {
+                            "import"
+                        };
+                        cx.declare(scope, n, what, span(&sp["local"]), false);
                     }
                 }
                 continue;
@@ -587,14 +848,21 @@ pub fn scope(ast: &Value) -> Value {
             }
             let mut names = Vec::new();
             declared_names(st, &mut names);
-            let kind_name: &'static str = match kind(st) {
-                "VariableDeclaration" => match st["kind"].as_str() {
+            // `export const a = 1` declares what its declaration declares.
+            let declaration = if st["declaration"].is_object() { &st["declaration"] } else { st };
+            let kind_name: &'static str = match kind(declaration) {
+                "VariableDeclaration" | "DeclareVariable" => match declaration["kind"].as_str() {
                     Some("const") => "const",
                     Some("let") => "let",
                     _ => "var",
                 },
-                k if k.contains("Function") => "function",
-                k if k.contains("Class") => "class",
+                "FunctionDeclaration" | "DeclareFunction" | "HookDeclaration" | "DeclareHook" => "function",
+                "ClassDeclaration" | "DeclareClass" => "class",
+                "EnumDeclaration" | "DeclareEnum" => "enum",
+                "ComponentDeclaration" | "DeclareComponent" => "component",
+                "RecordDeclaration" => "record",
+                "DeclareNamespace" => "namespace",
+                "ImportEqualsDeclaration" => "import",
                 _ => "type",
             };
             if kind_name != "var" {
@@ -610,7 +878,7 @@ pub fn scope(ast: &Value) -> Value {
             Value::Array(a) => a.iter().for_each(|c| collect_vars(c, out)),
             Value::Object(m) => {
                 let t = kind(s);
-                if t == "VariableDeclaration" && s["kind"] == "var" {
+                if matches!(t, "VariableDeclaration" | "DeclareVariable") && s["kind"] == "var" {
                     for d in s["declarations"].as_array().into_iter().flatten() {
                         pattern_names(&d["id"], out);
                     }
@@ -623,6 +891,8 @@ pub fn scope(ast: &Value) -> Value {
                         | "ArrowFunctionExpression"
                         | "ClassDeclaration"
                         | "ClassExpression"
+                        | "DeclareModule"
+                        | "DeclareNamespace"
                 ) {
                     return;
                 }
@@ -632,39 +902,73 @@ pub fn scope(ast: &Value) -> Value {
         }
     }
 
-    let mut cx =
-        Ctx { scopes: vec![Scope::default()], bindings: Vec::new(), undeclared: BTreeMap::new(), uses: Vec::new() };
-    cx.scopes[0].function = true;
+    let mut cx = Ctx {
+        scopes: vec![Scope { function: true, ..Scope::default() }],
+        bindings: Vec::new(),
+        uses: Vec::new(),
+        declarations: HashSet::new(),
+        evals: Vec::new(),
+        with_depth: 0,
+    };
     visit(ast, 0, &mut cx);
 
-    let uses = std::mem::take(&mut cx.uses);
-    for (scope, name, sp) in uses {
-        let mut s = Some(scope);
-        let mut found = None;
-        while let Some(i) = s {
-            if let Some(&b) = cx.scopes[i].names.get(&name) {
-                found = Some(b);
-                break;
-            }
-            s = cx.scopes[i].parent;
+    let mut undeclared: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for u in std::mem::take(&mut cx.uses) {
+        // A declaration's own identifier is visited like any other and is not a reference.
+        if cx.declarations.contains(&key(&u.span)) {
+            continue;
         }
-        match found {
-            Some(b) => {
-                // A binding's own declaration identifier is also visited as an `Identifier`; that
-                // use has the same span and does not count.
-                if cx.bindings[b].span != sp {
-                    cx.bindings[b].used = true;
+        let mut scope = Some(u.scope);
+        let mut found = Vec::new();
+        while let Some(i) = scope {
+            for (n, bit) in NAMESPACES.iter().enumerate() {
+                if u.namespaces & bit != 0 {
+                    if let Some(&b) = cx.scopes[i].names[n].get(&u.name) {
+                        if !found.contains(&b) {
+                            found.push(b);
+                        }
+                    }
                 }
             }
-            None => cx.undeclared.entry(name).or_default().push(sp),
+            if !found.is_empty() {
+                break;
+            }
+            scope = cx.scopes[i].parent;
+        }
+        if found.is_empty() {
+            if !u.in_with {
+                undeclared.entry(u.name).or_default().push(u.span);
+            }
+            continue;
+        }
+        for b in found {
+            cx.bindings[b].used = true;
+            cx.bindings[b].references.push(u.span.clone());
         }
     }
+    for &eval in &cx.evals {
+        let mut scope = Some(eval);
+        while let Some(i) = scope {
+            for &b in cx.scopes[i].names.iter().flat_map(HashMap::values) {
+                cx.bindings[b].used = true;
+            }
+            scope = cx.scopes[i].parent;
+        }
+    }
+    Resolution { bindings: cx.bindings, undeclared }
+}
+
+/// What `--scope` prints: how many names are declared, those never used (`namespace` says whether
+/// they are types, values or both) and those never declared.
+pub fn scope(ast: &Value) -> Value {
+    let resolution = resolve(ast);
     let known_globals: HashSet<&str> = [
         "undefined",
         "NaN",
         "Infinity",
         "globalThis",
         "arguments",
+        "eval",
         "console",
         "Object",
         "Array",
@@ -814,20 +1118,28 @@ pub fn scope(ast: &Value) -> Value {
     ]
     .into_iter()
     .collect();
-    let unused: Vec<Value> = cx
+    let unused: Vec<Value> = resolution
         .bindings
         .iter()
         .filter(|b| !b.used && !b.exported && !b.name.starts_with('_'))
-        .map(|b| json!({ "name": b.name, "kind": b.kind, "start": b.span["start"], "end": b.span["end"] }))
+        .map(|b| {
+            let namespace = match b.namespaces {
+                TYPE => "type",
+                VALUE => "value",
+                _ => "both",
+            };
+            json!({ "name": b.name, "kind": b.kind, "namespace": namespace,
+                    "start": b.span["start"], "end": b.span["end"] })
+        })
         .collect();
-    let undeclared: Vec<Value> = cx
+    let undeclared: Vec<Value> = resolution
         .undeclared
         .iter()
         .filter(|(n, _)| !known_globals.contains(n.as_str()))
         .map(|(n, spans)| json!({ "name": n, "uses": spans }))
         .collect();
     json!({
-        "bindings": cx.bindings.len(),
+        "bindings": resolution.bindings.len(),
         "unused": unused,
         "undeclared": undeclared,
     })

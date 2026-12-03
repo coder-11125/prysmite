@@ -16,7 +16,7 @@ impl<'a> Parser<'a> {
             }
         }
         let type_parameters = if self.is("<") { Some(Box::new(self.parse_type_params()?)) } else { None };
-        self.expect("=")?;
+        self.type_expect("=")?;
         let right = self.parse_type()?;
         self.semicolon()?;
         Ok(self.node(start, Kind::TypeAlias { id: Box::new(id), type_parameters, right: Box::new(right) }))
@@ -37,14 +37,17 @@ impl<'a> Parser<'a> {
         let lower_bound = if self.eat_kw("super")? { Some(Box::new(self.parse_union_type_pub()?)) } else { None };
         let upper_bound = if self.eat_kw("extends")? { Some(Box::new(self.parse_union_type_pub()?)) } else { None };
         if declare && self.is("=") {
-            return self.error(
+            self.complain(
                 "Unexpected token `=`. Initializers are not allowed in a `declare opaque type`.",
                 self.tok.start,
-            );
+            )?;
         }
         let impltype = if self.eat("=")? { Some(Box::new(self.parse_type()?)) } else { None };
+        if !declare && impltype.is_none() && self.is(":") {
+            return self.type_unexpected("the token `=`");
+        }
         if !declare && impltype.is_none() {
-            return self.error("Opaque type alias requires an underlying type (`= T`)", self.tok.start);
+            self.complain("Opaque type alias requires an underlying type (`= T`)", self.tok.start)?;
         }
         self.semicolon()?;
         Ok(self.node(
@@ -141,6 +144,23 @@ impl<'a> Parser<'a> {
             Tok::Ident(n) => n.clone(),
             _ => return self.unexpected(),
         };
+        if name == "async" {
+            if let Tok::Ident(next) = self.peek()?.tok {
+                let message = match next.as_str() {
+                    "function" => Some("async is an implementation detail and isn't necessary for your declare function statement. It is sufficient for your declare function to just have a Promise return type."),
+                    "component" => Some("async is an implementation detail and isn't necessary for declared components. Use `declare component` instead."),
+                    "hook" => Some("async is an implementation detail and isn't necessary for declared hooks. Use `declare hook` instead."),
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    // Flow reports it and declares the thing as if `async` weren't there.
+                    let at = self.tok.start;
+                    self.complain(message, at)?;
+                    self.next()?;
+                    return self.parse_declare_item(start, implicit);
+                }
+            }
+        }
         match name.as_str() {
             "const" if self.opts.enums && self.peek()?.tok == Tok::Ident("enum".into()) => {
                 // Flow quirk: under `declare export`, a const enum's range starts at `enum`.
@@ -155,6 +175,12 @@ impl<'a> Parser<'a> {
                 loop {
                     let dstart = self.tok.start;
                     let mut id = self.parse_binding_target()?;
+                    if self.is("!") {
+                        return self.error(
+                            "A definite assignment assertion `!` is not permitted in this context. It can only be used on a `let` or `var` declaration, and not in the head of a `for` loop, a `declare` statement, a declaration file, or a `declare module` or `declare namespace` body.",
+                            self.tok.start,
+                        );
+                    }
                     if self.is(":") {
                         let ann = self.parse_type_annotation()?;
                         attach_annotation(&mut id, ann);
@@ -235,7 +261,9 @@ impl<'a> Parser<'a> {
                 set_implicit(&mut n, implicit);
                 Ok(n)
             }
-            _ => self.unexpected(),
+            // `export` may be followed by a list; elsewhere `declare` was just an expression.
+            _ if implicit => self.unexpected_expecting("the token `{`"),
+            _ => self.unexpected_expecting("the end of an expression statement (`;`)"),
         }
     }
 
@@ -247,7 +275,7 @@ impl<'a> Parser<'a> {
         let tp = if self.is("<") { Some(Box::new(self.parse_type_params()?)) } else { None };
         let fn_type = self.parse_fn_type_rest(fstart, tp, ":")?;
         if matches!(&fn_type.kind, Kind::FunctionTypeAnnotation { return_type: None, .. }) {
-            return self.error("Unexpected token, expected the token `:`", self.tok.start);
+            return self.type_unexpected("the token `:`");
         }
         let ann =
             Node::new(Kind::TypeAnnotation { type_annotation: Box::new(fn_type.clone()) }, fn_type.start, fn_type.end);
@@ -401,7 +429,7 @@ impl<'a> Parser<'a> {
                     },
                 ));
                 if !self.is("}") {
-                    self.expect(",")?;
+                    self.list_comma("}")?;
                 }
             }
             self.next()?;
@@ -451,6 +479,9 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_enum(&mut self, start: usize, declare: bool) -> PResult<Node> {
         let is_const = self.eat_kw("const")?;
         self.expect_kw("enum")?;
+        if matches!(&self.tok.tok, Tok::Ident(name) if is_reserved(name)) {
+            return self.reserved_word();
+        }
         let id = Box::new(self.parse_ident()?);
         if declare && matches!(&id.kind, Kind::Identifier { name, .. } if is_non_alias_word(name)) {
             self.early("Unexpected reserved type", id.start)?;
@@ -463,7 +494,19 @@ impl<'a> Parser<'a> {
                     explicit = Some(t);
                     self.next()?;
                 }
-                _ => return self.unexpected(),
+                tok => {
+                    let name = enum_name(&id);
+                    let bad = match tok {
+                        Tok::Ident(t) => format!("Enum type `{t}` is not valid."),
+                        _ => "Supplied enum type is not valid.".into(),
+                    };
+                    return self.error(
+                        format!(
+                            "{bad} Use one of `boolean`, `number`, `string`, `symbol`, or `bigint` in enum `{name}`."
+                        ),
+                        self.tok.start,
+                    );
+                }
             }
         }
         let bstart = body_start;
@@ -471,13 +514,22 @@ impl<'a> Parser<'a> {
         let mut members = Vec::new();
         let mut has_unknown = false;
         while !self.is("}") {
+            if self.is_eof() {
+                self.ran_out("}")?;
+                break;
+            }
             if self.is("...") {
                 let dots = self.tok.start;
                 self.next()?;
                 has_unknown = true;
                 if !self.is("}") {
-                    return self
-                        .error("The `...` must come at the end of the enum body. Remove the trailing comma.", dots);
+                    let trailing = self.is(",") && self.peek()?.tok == Tok::Punct("}");
+                    let message = if trailing {
+                        "The `...` must come at the end of the enum body. Remove the trailing comma."
+                    } else {
+                        "The `...` must come after all enum members. Move it to the end of the enum body."
+                    };
+                    return self.error(message, dots);
                 }
                 break;
             } else {
@@ -503,10 +555,11 @@ impl<'a> Parser<'a> {
                     } else {
                         self.parse_assign()?
                     };
-                    if self.src.as_bytes()[init_start] == b'(' {
+                    if self.src.as_bytes().get(init_start) == Some(&b'(') {
+                        let (name, member) = (enum_name(&id), &self.src[mid.start..mid.end]);
                         return self.error(
-                            "The enum member initializer needs to be a literal (either a boolean, number, bigint, or string).",
-                            init.start,
+                            format!("The enum member initializer for `{member}` needs to be a literal (either a boolean, number, bigint, or string) in enum `{name}`."),
+                            init_start,
                         );
                     }
                     let k = match &init.kind {
@@ -514,7 +567,21 @@ impl<'a> Parser<'a> {
                         Kind::Literal { value: Value::Number(_), .. } => "number",
                         Kind::Literal { value: Value::Bool(_), .. } => "boolean",
                         Kind::Literal { bigint: Some(_), .. } => "bigint",
-                        _ => return self.error("Enum member initializer must be a literal", init.start),
+                        _ => {
+                            let (name, member) = (enum_name(&id), self.src[mid.start..mid.end].to_string());
+                            let message = match explicit.as_deref() {
+                                Some("symbol") => format!(
+                                    "Symbol enum members cannot be initialized. Use `{member},` in enum `{name}`."
+                                ),
+                                Some(t) => format!(
+                                    "Enum `{name}` has type `{t}`, so the initializer of `{member}` needs to be a {t} literal."
+                                ),
+                                None => format!(
+                                    "The enum member initializer for `{member}` needs to be a literal (either a boolean, number, bigint, or string) in enum `{name}`."
+                                ),
+                            };
+                            return self.error(message, init.start);
+                        }
                     };
                     let init = Box::new(init);
                     members.push(self.node(
@@ -531,7 +598,22 @@ impl<'a> Parser<'a> {
                 }
             }
             if !self.is("}") {
-                self.expect(",")?;
+                if self.is(";") {
+                    self.complain("Enum members are separated with `,`. Replace `;` with `,`.", self.tok.start)?;
+                    self.next()?;
+                    continue;
+                }
+                if self.is(":") {
+                    let member = members.last().map_or("", |m| {
+                        let end = self.src[m.start..m.end].find('=').map_or(m.end, |i| m.start + i);
+                        self.src[m.start..end].trim_end()
+                    });
+                    return self.error(
+                        format!("Enum member names and initializers are separated with `=`. Replace `{member}:` with `{member} =`."),
+                        self.tok.start,
+                    );
+                }
+                self.list_comma("}")?;
             }
         }
         self.next()?;
@@ -546,6 +628,13 @@ impl<'a> Parser<'a> {
                 Kind::EnumDeclaration { id, body, is_const }
             },
         ))
+    }
+}
+
+fn enum_name(id: &Node) -> &str {
+    match &id.kind {
+        Kind::Identifier { name, .. } => name,
+        _ => "",
     }
 }
 
@@ -581,11 +670,6 @@ impl<'a> Parser<'a> {
 // ───────────────────── components, hooks, namespaces ─────────────────────
 
 impl<'a> Parser<'a> {
-    /// `renders T` / `renders? T` / `renders* T` after component parameters.
-    pub(super) fn parse_renders_type_public(&mut self) -> PResult<Opt> {
-        self.parse_renders_type()
-    }
-
     fn parse_renders_type(&mut self) -> PResult<Opt> {
         if !self.is_kw("renders") {
             return Ok(None);
@@ -604,6 +688,24 @@ impl<'a> Parser<'a> {
         Ok(Some(Box::new(
             self.node(start, Kind::TypeOperator { operator: operator.to_string(), type_annotation: Box::new(t) }),
         )))
+    }
+
+    /// What a component renders: `renders T`. Flow reads a `:` there as a mistake, reports it and
+    /// takes the type after it all the same.
+    pub(super) fn render_annotation(&mut self) -> PResult<Opt> {
+        if self.is(":") {
+            let start = self.tok.start;
+            self.complain(
+                "Components use `renders` instead of `:` to annotate the render type of a component.",
+                start,
+            )?;
+            self.next()?;
+            let t = self.parse_prefix_type_public()?;
+            return Ok(Some(Box::new(
+                self.node(start, Kind::TypeOperator { operator: "renders".to_string(), type_annotation: Box::new(t) }),
+            )));
+        }
+        self.parse_renders_type()
     }
 
     /// `(a: T, 'b' as c?: U = 1, ...rest: P)`
@@ -632,22 +734,39 @@ impl<'a> Parser<'a> {
                 params
                     .push(self.node(pstart, Kind::RestElement { argument: Box::new(argument), type_annotation: None }));
             } else {
+                let mut destructured: Option<Node> = None;
                 let name = if let Tok::Str(s) = self.tok.tok.clone() {
                     self.next()?;
                     let raw = self.src[pstart..self.prev_end].to_string();
                     self.node(pstart, Kind::str_lit(s, raw))
+                } else if matches!(self.tok.tok, Tok::Punct("{" | "[")) {
+                    // Flow reports it, names the parameter with an empty identifier, and takes the
+                    // pattern as its binding.
+                    self.complain(
+                        "Component params must be an identifier. If you'd like to destructure, you should use `name as {destructure}`",
+                        self.tok.start,
+                    )?;
+                    let at = self.tok.start;
+                    destructured = Some(self.parse_binding_target()?);
+                    Node::new(Kind::Identifier { name: String::new(), type_annotation: None, optional: false }, at, at)
                 } else {
                     self.parse_ident_name()?
                 };
-                let (mut local, shorthand) = if self.eat_kw("as")? {
+                let (mut local, shorthand) = if let Some(pattern) = destructured.take() {
+                    (pattern, false)
+                } else if self.eat_kw("as")? {
                     (self.parse_binding_target()?, false)
                 } else {
                     // Without `as local`, the name is also the binding, so it can't be a keyword.
                     if matches!(&name.kind, Kind::Identifier { name, .. } if is_reserved(name)) {
-                        return self.error("Unexpected reserved word", name.start);
+                        self.complain("Unexpected reserved word", name.start)?;
                     }
                     if !matches!(name.kind, Kind::Identifier { .. }) {
-                        return self.error("String component parameter names need `as local`", pstart);
+                        let text = self.src[name.start + 1..name.end.saturating_sub(1)].to_string();
+                        self.complain(
+                            format!("String params require local bindings using `as` renaming. You can use `'{text}' as {text}: <TYPE>` "),
+                            self.tok.start,
+                        )?;
                     }
                     (name.clone(), true)
                 };
@@ -721,7 +840,7 @@ impl<'a> Parser<'a> {
         let type_parameters = if self.is("<") { Some(Box::new(self.parse_type_params()?)) } else { None };
         let params = self.parse_component_params()?;
         self.check_component_params_unique(&params)?;
-        let renders_type = self.parse_renders_type()?;
+        let renders_type = self.render_annotation()?;
         if !self.is("{") {
             // A component without a body is a declaration (Flow's implicit `declare component`).
             self.eat(";")?;
@@ -755,7 +874,7 @@ impl<'a> Parser<'a> {
         let id = Box::new(self.parse_ident()?);
         let type_parameters = if self.is("<") { Some(Box::new(self.parse_type_params()?)) } else { None };
         let params = self.parse_component_params()?;
-        let renders_type = self.parse_renders_type()?;
+        let renders_type = self.render_annotation()?;
         self.semicolon()?;
         Ok(self.node(
             start,

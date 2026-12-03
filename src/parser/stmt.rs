@@ -26,10 +26,12 @@ impl<'a> Parser<'a> {
             if self.is_eof() {
                 if until_brace {
                     if self.recover {
-                        self.errors.push(ParseError::new("Unexpected end of input", self.tok.start));
+                        self.errors
+                            .get_mut()
+                            .push(ParseError::new("Unexpected end of input, expected the token `}`", self.tok.start));
                         break;
                     }
-                    return self.unexpected();
+                    return self.unclosed("}");
                 }
                 break;
             }
@@ -72,10 +74,12 @@ impl<'a> Parser<'a> {
         while !self.is("}") {
             if self.is_eof() {
                 if self.recover {
-                    self.errors.push(ParseError::new("Unexpected end of input", self.tok.start));
+                    self.errors
+                        .get_mut()
+                        .push(ParseError::new("Unexpected end of input, expected the token `}`", self.tok.start));
                     return Ok(self.node(start, Kind::BlockStatement { body }));
                 }
-                return self.unexpected();
+                return self.unclosed("}");
             }
             if let Some(st) = self.parse_statement_recovering()? {
                 body.push(st);
@@ -118,10 +122,19 @@ impl<'a> Parser<'a> {
     fn require_declaration_name(&self, n: &Node) -> PResult<()> {
         let anonymous =
             matches!(&n.kind, Kind::FunctionDeclaration { id: None, .. } | Kind::ClassDeclaration { id: None, .. });
-        if anonymous {
-            return self.error("Unexpected token, expected an identifier", n.start);
+        if !anonymous {
+            return Ok(());
         }
-        Ok(())
+        // Report the token that sits where the name should be.
+        let mut at = crate::lower::skip_trivia(self.src, n.start);
+        loop {
+            let rest = &self.src[at..];
+            let word = ["async", "function", "abstract", "class", "*"].iter().find(|w| rest.starts_with(**w));
+            let Some(word) = word else { break };
+            at = crate::lower::skip_trivia(self.src, at + word.len());
+        }
+        let token = self.src[at..].chars().next().map_or_else(|| "end of input".into(), |c| format!("token `{c}`"));
+        self.error(format!("Unexpected {token}, expected an identifier"), at)
     }
 
     /// Does the current token begin a declaration (not allowed as an `if`/loop/label body)?
@@ -145,13 +158,19 @@ impl<'a> Parser<'a> {
             "interface" => self.interface_name_follows()?,
             "component" => self.ident_follows_any_line()?,
             "type" => self.type_name_follows()?,
-            "declare" | "record" | "hook" => self.ident_follows()?,
+            "record" => self.opts.records && self.ident_follows()?,
+            "declare" | "hook" => self.ident_follows()?,
             _ => false,
         })
     }
 
     /// A statement used as the body of `if`/`else`, a loop or a label.
     pub(super) fn parse_sub_statement(&mut self) -> PResult<Node> {
+        if self.opts.records && self.is_kw("record") && self.ident_follows()? {
+            // Flow reads `record` here as an expression, and stops at the name.
+            self.next()?;
+            return self.unexpected_expecting("the end of an expression statement (`;`)");
+        }
         if self.is_declaration_start()? {
             return self.unexpected();
         }
@@ -190,7 +209,7 @@ impl<'a> Parser<'a> {
     /// `type <name>`: like `interface`, except `in`/`instanceof` (then it's an expression).
     pub(super) fn type_name_follows(&mut self) -> PResult<bool> {
         let nx = self.peek()?;
-        Ok(!nx.nl_before && matches!(&nx.tok, Tok::Ident(n) if !matches!(n.as_str(), "in" | "instanceof")))
+        Ok(!nx.nl_before && matches!(&nx.tok, Tok::Ident(n) if !matches!(n.as_str(), "in" | "instanceof" | "extends")))
     }
 
     /// Does an identifier follow, even on a later line? (`component` and `interface` ignore newlines.)
@@ -222,12 +241,29 @@ impl<'a> Parser<'a> {
                 self.next()?;
                 Ok(self.node(start, Kind::EmptyStatement))
             }
+            // A statement cannot begin with these.
+            Tok::Punct(punct @ ("." | ")" | ":" | "=>" | "?.")) if punct != "=>" || !self.tok.nl_before => {
+                let Err(error) = self.unexpected_expecting::<()>("the start of a statement") else { unreachable!() };
+                // When recovering, step over it and read the statement that follows.
+                self.tolerate(error)?;
+                self.next()?;
+                if self.is_eof() || self.is("}") {
+                    Ok(self.node(start, Kind::EmptyStatement))
+                } else {
+                    self.parse_statement()
+                }
+            }
             Tok::Punct("@") => {
                 self.pending_decorators = self.parse_decorators()?;
                 // Flow quirk: only top-level decorated classes start at `class`.
                 self.decorators_outside = top_level;
                 if self.is_kw("export") {
                     return self.parse_export();
+                }
+                if !(self.is_kw("class") || self.is_kw("abstract")) {
+                    self.complain("Found a decorator in an unsupported position.", start)?;
+                    self.pending_decorators.clear();
+                    return self.parse_statement();
                 }
                 let c = self.parse_class(true)?;
                 self.require_declaration_name(&c)?;
@@ -242,7 +278,7 @@ impl<'a> Parser<'a> {
                 "function" if self.ambient => {
                     // Ambient functions may be bare signatures: `function f(x: T): U`.
                     let snap = self.snapshot();
-                    match self.parse_function(start, false, true) {
+                    match self.speculate(|p| p.parse_function(start, false, true)) {
                         Ok(f) => Ok(f),
                         Err(_) => {
                             self.restore(snap);
@@ -361,7 +397,7 @@ impl<'a> Parser<'a> {
                 "throw" => {
                     self.next()?;
                     if self.tok.nl_before {
-                        return self.error("Illegal newline after throw", self.tok.start);
+                        self.complain("Illegal newline after throw", self.tok.start)?;
                     }
                     let argument = self.parse_expression()?;
                     self.semicolon()?;
@@ -388,6 +424,10 @@ impl<'a> Parser<'a> {
                     if matches!(&nx.tok, Tok::Punct("(") | Tok::Punct(".")) {
                         self.parse_expression_statement()
                     } else if !top_level && !self.ambient {
+                        if matches!(nx.tok, Tok::Str(_)) {
+                            self.next()?;
+                            return self.unexpected_expecting("the token `(`");
+                        }
                         self.unexpected()
                     } else {
                         self.parse_import()
@@ -396,6 +436,9 @@ impl<'a> Parser<'a> {
                 "export" if !top_level && !self.ambient => self.unexpected(),
                 "export" => self.parse_export(),
                 "type" if self.opts.types && self.type_name_follows()? => self.parse_type_alias(start, false),
+                "type" if !self.opts.types && self.type_name_follows()? => {
+                    self.error("Type aliases are not allowed in untyped mode", start)
+                }
                 "opaque" if self.opts.types => {
                     let nx = self.peek()?;
                     if nx.tok == Tok::Ident("type".into()) && !nx.nl_before {
@@ -422,10 +465,12 @@ impl<'a> Parser<'a> {
                     Some(m) => Ok(m),
                     None => self.parse_expression_statement(),
                 },
-                "record" if self.ident_follows()? || self.record_named_of()? => self.parse_record_declaration(start),
+                "record" if self.opts.records && (self.ident_follows()? || self.record_named_of()?) => {
+                    self.parse_record_declaration(start)
+                }
                 "component" if self.opts.components && self.decl_name_follows(true)? && self.ambient => {
                     let snap = self.snapshot();
-                    match self.parse_component(start, false) {
+                    match self.speculate(|p| p.parse_component(start, false)) {
                         Ok(c) => Ok(c),
                         Err(_) => {
                             self.restore(snap);
@@ -458,7 +503,15 @@ impl<'a> Parser<'a> {
 
     fn parse_expression_statement(&mut self) -> PResult<Node> {
         let start = self.tok.start;
-        let expression = self.parse_expression()?;
+        let expression = if std::mem::take(&mut self.single_expression) {
+            let e = self.parse_assign()?;
+            if self.is(",") {
+                return self.unexpected_expecting("the end of an expression statement (`;`)");
+            }
+            e
+        } else {
+            self.parse_expression()?
+        };
         self.expr_semicolon()?;
         Ok(self.node(start, Kind::ExpressionStatement { expression: Box::new(expression), directive: None }))
     }
@@ -516,6 +569,9 @@ impl<'a> Parser<'a> {
             let mut param = None;
             if self.eat("(")? {
                 let mut p = self.parse_binding_target()?;
+                if self.is("?") {
+                    self.optional_not_allowed()?;
+                }
                 if self.is(":") {
                     let ann = self.parse_type_annotation()?;
                     attach_annotation(&mut p, ann);
@@ -528,7 +584,7 @@ impl<'a> Parser<'a> {
         }
         let finalizer = if self.eat_kw("finally")? { Some(Box::new(self.parse_block()?)) } else { None };
         if handler.is_none() && finalizer.is_none() {
-            return self.error("Missing catch or finally clause", start);
+            self.complain("Missing catch or finally clause", start)?;
         }
         Ok(self.node(start, Kind::TryStatement { block: Box::new(block), handler, finalizer }))
     }
@@ -540,6 +596,10 @@ impl<'a> Parser<'a> {
         self.expect("{")?;
         let mut cases = Vec::new();
         while !self.is("}") {
+            if self.is_eof() {
+                self.ran_out("}")?;
+                break;
+            }
             let cstart = self.tok.start;
             let test = if self.eat_kw("default")? {
                 None
@@ -553,7 +613,7 @@ impl<'a> Parser<'a> {
             while !self.is("}") && !self.is_kw("case") && !self.is_kw("default") {
                 if self.is_eof() {
                     self.breakable_depth -= 1;
-                    return self.unexpected();
+                    return self.unclosed("}");
                 }
                 match self.parse_statement() {
                     Ok(st) => consequent.push(st),
@@ -592,8 +652,10 @@ impl<'a> Parser<'a> {
             let r = if is_decl {
                 let kind = self.src[self.tok.start..self.tok.end].to_string();
                 self.next()?;
-                self.parse_var_declarators()
-                    .map(|declarations| self.node(istart, Kind::VariableDeclaration { declarations, kind }))
+                let saved_no_definite = std::mem::replace(&mut self.no_definite, true);
+                let declarations = self.parse_var_declarators();
+                self.no_definite = saved_no_definite;
+                declarations.map(|declarations| self.node(istart, Kind::VariableDeclaration { declarations, kind }))
             } else {
                 self.parse_expression()
             };
@@ -606,22 +668,19 @@ impl<'a> Parser<'a> {
             self.cover_inits = cover_before;
             if self.is_kw("of") || self.is_kw("in") {
                 let is_of = self.is_kw("of");
-                if let Kind::VariableDeclaration { declarations, kind } = &n.kind {
+                if let Kind::VariableDeclaration { declarations, .. } = &n.kind {
                     if declarations.len() != 1 {
                         self.early("Invalid left-hand side in for-loop: must have a single binding", n.start)?;
                     }
                     if let Some(d) = declarations.first() {
-                        if let Kind::VariableDeclarator { init: Some(_), id, .. } = &d.kind {
-                            let legacy_ok =
-                                !is_of && kind == "var" && matches!(id.kind, Kind::Identifier { .. }) && !self.strict;
-                            if !legacy_ok {
-                                self.early("Initializers are not allowed in a for-in or for-of loop", d.start)?;
-                            }
+                        if matches!(d.kind, Kind::VariableDeclarator { init: Some(_), .. }) {
+                            let which = if is_of { "of" } else { "in" };
+                            self.early(format!("Invalid left-hand side in for-{which}"), n.start)?;
                         }
                     }
                 }
                 if is_await && !is_of {
-                    return self.unexpected();
+                    return self.unexpected_expecting("the token `of`");
                 }
                 if is_of
                     && !is_await
@@ -629,7 +688,7 @@ impl<'a> Parser<'a> {
                     && &self.src[n.start..n.end] == "async"
                     && !self.parenthesized.contains(&(n.start, n.end))
                 {
-                    return self.error("Invalid left-hand side in for-of", n.start);
+                    self.complain("Invalid left-hand side in for-of", n.start)?;
                 }
                 self.next()?;
                 let left = if is_decl { n } else { self.to_pattern(n)? };
@@ -652,7 +711,7 @@ impl<'a> Parser<'a> {
             init = Some(Box::new(n));
         }
         if is_await {
-            return self.unexpected();
+            return self.unexpected_expecting("the token `of`");
         }
         self.expect(";")?;
         let test = if self.is(";") { None } else { Some(Box::new(self.parse_expression()?)) };
@@ -663,14 +722,25 @@ impl<'a> Parser<'a> {
         Ok(self.node(start, Kind::ForStatement { init, test, update, body: Box::new(body) }))
     }
 
+    fn optional_not_allowed(&mut self) -> PResult<()> {
+        self.complain("Unexpected `?` (optional modifier not allowed here)", self.tok.start)?;
+        self.next()
+    }
+
     fn parse_var_statement(&mut self) -> PResult<Node> {
         let start = self.tok.start;
         let kind = self.src[self.tok.start..self.tok.end].to_string();
         self.next()?;
         let saved_no_let = std::mem::replace(&mut self.no_let_ident, kind != "var");
+        let saved_no_definite = std::mem::replace(&mut self.no_definite, self.ambient);
         let declarations = self.parse_var_declarators();
+        self.no_definite = saved_no_definite;
         self.no_let_ident = saved_no_let;
         let declarations = declarations?;
+        if self.is("!") && !self.tok.nl_before {
+            // After a pattern, `!` is just where the `;` should be.
+            self.semicolon()?;
+        }
         self.check_initialized(&kind, &declarations)?;
         self.semicolon()?;
         Ok(self.node(start, Kind::VariableDeclaration { declarations, kind }))
@@ -681,17 +751,33 @@ impl<'a> Parser<'a> {
         loop {
             let start = self.tok.start;
             let mut id = self.parse_binding_target()?;
-            let definite = self.is("!") && self.peek()?.tok == Tok::Punct(":") && {
+            if self.is("?") {
+                self.optional_not_allowed()?;
+            }
+            // `let a!: T`. Only a plain name can carry the assertion.
+            let bang = (matches!(id.kind, Kind::Identifier { .. }) && self.is("!") && !self.tok.nl_before)
+                .then_some(self.tok.start);
+            if let Some(at) = bang {
+                if !self.opts.types {
+                    return self.error("Type modifiers are not allowed in untyped mode", at);
+                }
+                if self.no_definite {
+                    self.early(DEFINITE_NOT_ON_VARIABLE, at)?;
+                }
                 self.next()?;
-                true
-            };
+            }
+            let definite = bang.is_some();
             if self.is(":") {
                 let ann = self.parse_type_annotation()?;
                 attach_annotation(&mut id, ann);
             }
             let init = if self.eat("=")? { Some(Box::new(self.parse_assign()?)) } else { None };
-            if definite && init.is_some() {
-                self.early("Declarations with initializers cannot also have definite assignment assertions.", start)?;
+            if let Some(at) = bang {
+                if init.is_some() {
+                    self.early(DEFINITE_WITH_INITIALIZER, at)?;
+                } else if !matches!(&id.kind, Kind::Identifier { type_annotation: Some(_), .. }) {
+                    self.early(DEFINITE_WITHOUT_TYPE, at)?;
+                }
             }
             decls.push(self.node(start, Kind::VariableDeclarator { id: Box::new(id), init, definite }));
             if !self.eat(",")? {
@@ -707,7 +793,9 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_function(&mut self, start: usize, is_async: bool, is_decl: bool) -> PResult<Node> {
         self.expect_kw("function")?;
         let generator = self.eat("*")?;
-        let id = if self.at_ident() { Some(Box::new(self.parse_ident()?)) } else { None };
+        // A reserved word here is a bad name, not a missing one.
+        let named = self.at_ident() || matches!(&self.tok.tok, Tok::Ident(name) if is_reserved(name));
+        let id = if named { Some(Box::new(self.parse_ident()?)) } else { None };
         let f = self.parse_fn_tail(is_async, generator)?;
         self.check_unique_params(&f.params, false)?;
         let kind = if is_decl {
@@ -809,7 +897,7 @@ impl<'a> Parser<'a> {
             let this_first = params.is_empty() && is_this_param(&p);
             params.push(p);
             if is_rest && !self.is(")") {
-                self.early("Rest parameter must be final parameter of an argument list", pstart)?;
+                self.early("Rest parameter must be final parameter of an argument list", self.tok.start)?;
             }
             if !self.is(")")
                 && !(this_first && !self.is(",") && matches!(self.tok.tok, Tok::Ident(_) | Tok::Punct("{" | "...")))
@@ -829,6 +917,9 @@ impl<'a> Parser<'a> {
         let start = self.tok.start;
         if self.eat("...")? {
             let mut argument = self.parse_binding_target()?;
+            if self.is("?") {
+                self.optional_not_allowed()?;
+            }
             if self.is(":") {
                 let ann = self.parse_type_annotation()?;
                 attach_annotation(&mut argument, ann);
@@ -877,18 +968,29 @@ impl<'a> Parser<'a> {
             ));
         }
         // Flow `this` parameter: `function f(this: Foo, x: number)`
-        let mut p = if self.is_kw("this") && self.peek()?.tok == Tok::Punct(":") {
+        let mut p = if self.is_kw("this") && matches!(self.peek()?.tok, Tok::Punct(":" | "?" | ")" | "=" | ",")) {
             self.parse_ident_name()?
         } else {
             self.parse_binding_target()?
         };
-        let mut optional_pattern = false;
+        // A bare `this` parameter needs its type.
+        if matches!(&p.kind, Kind::Identifier { name, .. } if name == "this") && !self.is(":") {
+            if self.is("?") {
+                self.complain("The `this` parameter cannot be optional.", self.tok.start)?;
+            }
+            self.early("A type annotation is required for the `this` parameter.", self.tok.start)?;
+        }
+        let mut optional_pattern = None;
         if self.is("?") {
+            if matches!(&p.kind, Kind::Identifier { name, .. } if name == "this") {
+                self.early("The `this` parameter cannot be optional.", self.tok.start)?;
+            }
+            let at = self.tok.start;
             self.next()?;
             if let Kind::Identifier { optional, .. } = &mut p.kind {
                 *optional = true;
             } else {
-                optional_pattern = true;
+                optional_pattern = Some(at);
             }
             p.end = self.prev_end;
         }
@@ -896,8 +998,8 @@ impl<'a> Parser<'a> {
             let ann = self.parse_type_annotation()?;
             attach_annotation(&mut p, ann);
         }
-        if optional_pattern && !self.is("=") {
-            self.early("Optional destructuring patterns must use a default value (e.g., `{...}: T = {}`).", p.start)?;
+        if let (Some(at), false) = (optional_pattern, self.is("=")) {
+            self.early("Optional destructuring patterns must use a default value (e.g., `{...}: T = {}`).", at)?;
         }
         if self.eat("=")? {
             let right = self.parse_assign()?;
@@ -914,6 +1016,10 @@ impl<'a> Parser<'a> {
         } else if self.is("{") {
             self.parse_object_pattern()
         } else {
+            if matches!(&self.tok.tok, Tok::Ident(name) if is_reserved(name)) {
+                let error = self.reserved_word();
+                return self.placeholder_name(error);
+            }
             let id = self.parse_ident()?;
             self.check_binding_name(&id)?;
             Ok(id)
@@ -987,6 +1093,9 @@ impl<'a> Parser<'a> {
             let pstart = self.tok.start;
             if self.eat("...")? {
                 let argument = self.parse_binding_target()?;
+                if self.is("?") {
+                    self.optional_not_allowed()?;
+                }
                 properties
                     .push(self.node(pstart, Kind::RestElement { argument: Box::new(argument), type_annotation: None }));
                 if self.is(",") {
@@ -1019,6 +1128,9 @@ impl<'a> Parser<'a> {
                         self.check_ident_name(name, key.start)?;
                     }
                     let mut v = key.clone();
+                    if self.is("?") {
+                        self.optional_not_allowed()?;
+                    }
                     if self.eat("=")? {
                         let right = self.parse_assign()?;
                         let end = if self.parenthesized.contains(&(right.start, right.end)) {
@@ -1075,10 +1187,14 @@ impl<'a> Parser<'a> {
     /// `[` starts a computed class member, not a subscript.
     fn parse_decorator_expression(&mut self) -> PResult<Node> {
         let start = self.tok.start;
+        let at_sign = self.src[..start].rfind('@').unwrap_or(start);
+        if matches!(&self.tok.tok, Tok::Ident(name) if is_reserved(name)) {
+            return self.reserved_word();
+        }
         if self.is("(") {
             let e = self.parse_primary_pub()?;
             if self.is(".") || self.is("(") {
-                return self.error("Found a decorator in an unsupported position.", self.tok.start);
+                return self.error("Found a decorator in an unsupported position.", at_sign);
             }
             return Ok(e);
         }
@@ -1204,9 +1320,15 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.is_eof() {
-                return self.unexpected();
+                self.ran_out("}")?;
+                break;
             }
             let m = self.parse_class_member(in_abstract)?;
+            if is_constructor(&m) && body.iter().any(is_constructor) {
+                if let Kind::MethodDefinition { key, .. } = &m.kind {
+                    self.early("Classes may only have one constructor", key.start)?;
+                }
+            }
             self.record_private(&m, &mut privates)?;
             body.push(m);
         }
@@ -1222,7 +1344,7 @@ impl<'a> Parser<'a> {
         }
         Ok(match &nx.tok {
             Tok::Ident(_) | Tok::Str(_) | Tok::Num(_) | Tok::BigInt(_) | Tok::Private(_) => true,
-            Tok::Punct(p) => matches!(*p, "[" | "*" | "+" | "-" | "@") || (*p == "{" && self.is_kw("static")),
+            Tok::Punct(p) => matches!(*p, "[" | "*" | "+" | "-" | "@" | "#") || (*p == "{" && self.is_kw("static")),
             _ => false,
         })
     }
@@ -1233,6 +1355,7 @@ impl<'a> Parser<'a> {
         let mut is_static = false;
         let mut declare = false;
         let mut is_abstract = false;
+        let mut static_abstract = false;
         let mut is_override = false;
         let mut is_async = false;
         let mut generator = false;
@@ -1278,11 +1401,14 @@ impl<'a> Parser<'a> {
                 declare = true;
                 self.next()?;
             } else if self.is_kw("abstract") && self.class_modifier_applies()? {
-                if is_static {
-                    self.early("`static` modifier can't be used with the `abstract` modifier.", self.tok.start)?;
-                }
-                if is_override || is_abstract {
+                if is_abstract {
                     return self.unexpected();
+                }
+                static_abstract = is_static;
+                if is_override {
+                    // `override abstract`: Flow reads `abstract` as the member's name.
+                    self.next()?;
+                    return self.unexpected_expecting("the token `(`");
                 }
                 is_abstract = true;
                 self.next()?;
@@ -1333,7 +1459,14 @@ impl<'a> Parser<'a> {
         if variance.is_none() && (self.is("+") || self.is("-")) {
             variance = Some(Box::new(self.parse_variance()?));
         }
+        if variance.is_some() && self.is("*") {
+            let at = variance.as_ref().map_or(self.tok.start, |v| v.start);
+            return self.error("Unexpected variance sigil", at);
+        }
         let (mut key, computed) = self.parse_prop_key()?;
+        if static_abstract {
+            self.early("`static` modifier can't be used with the `abstract` modifier.", key.start)?;
+        }
         let key_name: Option<String> = match &key.kind {
             Kind::Identifier { name, .. } if !computed => Some(name.clone()),
             Kind::Literal { value: Value::String(s), .. } if !computed => Some(s.clone()),
@@ -1356,13 +1489,16 @@ impl<'a> Parser<'a> {
         }
         let is_method_next = self.is("(") || self.is("<");
         if is_method_next && kind != "method" && self.is("<") {
-            return self.unexpected();
+            return self.unexpected_expecting("the token `(`");
+        }
+        if !self.opts.types && (self.is(":") || self.is("<")) {
+            self.untyped_complaint("Type annotations are not allowed in untyped mode", self.tok.start)?;
         }
         if declare && (is_async || generator || kind != "method" || is_method_next) {
             self.early("`declare` modifier can only appear on class fields.", start)?;
         }
         if is_override && !is_static && key_name.as_deref() == Some("constructor") && is_method_next {
-            self.early("'override' modifier cannot appear on a constructor declaration", key.start)?;
+            self.early("'override' modifier cannot appear on a constructor declaration", start)?;
         }
         if is_static && key_name.as_deref() == Some("constructor") && !is_method_next {
             self.early("Classes may not have static fields named `constructor`.", key.start)?;
@@ -1375,11 +1511,17 @@ impl<'a> Parser<'a> {
             }
         }
         if is_static && key_name.as_deref() == Some("prototype") {
-            self.early("Classes may not have a static property named `prototype`", key.start)?;
+            self.early(
+                format!(
+                    "Classes may not have static {} named `prototype`.",
+                    if is_method_next && kind == "method" { "methods" } else { "fields" }
+                ),
+                key.start,
+            )?;
         }
         if !is_static && key_name.as_deref() == Some("constructor") {
             if !is_method_next {
-                self.early("Classes may not have fields named `constructor`", key.start)?;
+                self.early("Classes may not have fields named `constructor`.", key.start)?;
             } else {
                 if is_async {
                     self.early("Constructor can't be an async function.", key.start)?;
@@ -1388,7 +1530,7 @@ impl<'a> Parser<'a> {
                     self.early("Constructor can't be a generator.", key.start)?;
                 }
                 if kind != "method" {
-                    self.early("Constructor can't have get/set modifier", key.start)?;
+                    self.early("Constructor can't be an accessor.", key.start)?;
                 }
             }
         }
@@ -1396,13 +1538,17 @@ impl<'a> Parser<'a> {
         if is_abstract && (self.is("(") || self.is("<")) {
             // `abstract m(): void;` — a signature, typed like a function type.
             if !in_abstract {
-                return self.error("Abstract methods can only appear within an abstract class.", start);
+                self.complain("Abstract methods can only appear within an abstract class.", start)?;
             }
             let vstart = self.tok.start;
             let tp = if self.is("<") { Some(Box::new(self.parse_type_params()?)) } else { None };
             let mut value = self.parse_fn_type_rest(vstart, tp, ":")?;
             // Flow quirk: an abstract method's function type stops at its `)`.
             value.end = self.fn_params_end;
+            let continues = !self.is(";") && !self.is("}") && !self.is_eof() && !self.tok.nl_before;
+            if self.is("{") || continues {
+                self.early("Abstract methods cannot have an implementation.", self.tok.start)?;
+            }
             self.semicolon()?;
             return Ok(self.node(
                 start,
@@ -1417,7 +1563,7 @@ impl<'a> Parser<'a> {
         }
         if is_abstract {
             if !in_abstract {
-                return self.error("Abstract properties can only appear within an abstract class.", start);
+                self.complain("Abstract properties can only appear within an abstract class.", start)?;
             }
             let type_annotation = if self.is(":") { Some(Box::new(self.parse_type_annotation()?)) } else { None };
             // As for other fields, a typed one needs no separator unless the next token continues it.
@@ -1464,10 +1610,12 @@ impl<'a> Parser<'a> {
             // `m(x: T): U;` — a bodiless signature (Flow's DeclareMethodDefinition).
             let snap = self.snapshot();
             let vstart = self.tok.start;
+            self.speculating += 1;
             let sig = (|this: &mut Self| -> PResult<Node> {
                 let tp = if this.is("<") { Some(Box::new(this.parse_type_params()?)) } else { None };
                 this.parse_fn_type_rest(vstart, tp, ":")
             })(self);
+            self.speculating -= 1;
             if let Ok(mut f) = sig {
                 // Parameters of a class method signature are named (`m(x: T)`); an optional
                 // signature may omit the return type, which then defaults to `any`.
@@ -1540,7 +1688,7 @@ impl<'a> Parser<'a> {
             if is_ctor && f.params.iter().any(is_this_param) {
                 self.early(
                     "Constructors cannot have a `this` parameter; constructors don't bind `this` like other functions.",
-                    kstart,
+                    f.params.iter().find(|p| is_this_param(p)).map_or(kstart, |p| p.start),
                 )?;
             }
             self.check_accessor_params(kind, &f.params, key.start)?;
@@ -1577,10 +1725,26 @@ impl<'a> Parser<'a> {
         }
         // Field: `[+-]name[?!][: T] [= value];`
         let optional = self.eat("?")?;
-        let definite = !optional && !self.tok.nl_before && self.eat("!")?;
+        if optional && self.is("!") {
+            return self.unexpected_expecting("an identifier");
+        }
+        let bang = (!self.tok.nl_before && self.is("!")).then_some(self.tok.start);
+        if let Some(at) = bang {
+            if !self.opts.types {
+                return self.error("Type modifiers are not allowed in untyped mode", at);
+            }
+            if declare || is_static || is_abstract || self.ambient {
+                self.early(DEFINITE_NOT_ON_FIELD, at)?;
+            }
+            self.next()?;
+            if self.is("(") {
+                return self.unexpected();
+            }
+        }
+        let definite = bang.is_some();
         let type_annotation = if self.is(":") { Some(Box::new(self.parse_type_annotation()?)) } else { None };
-        if definite && type_annotation.is_none() {
-            self.early("Declarations with definite assignment assertions must also have type annotations.", key.start)?;
+        if let (Some(at), None, false) = (bang, &type_annotation, self.is("=")) {
+            self.early(DEFINITE_WITHOUT_TYPE, at)?;
         }
         let value = if self.is("=") {
             if declare {
@@ -1604,8 +1768,8 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        if definite && value.is_some() {
-            self.early("Declarations with initializers cannot also have definite assignment assertions.", key.start)?;
+        if let (Some(at), true) = (bang, value.is_some()) {
+            self.early(DEFINITE_WITH_INITIALIZER, at)?;
         }
         // Flow doesn't require a separator after a field that has a type or an initializer,
         // unless the next token could continue the member (`[`, `(`).
@@ -1646,6 +1810,34 @@ impl<'a> Parser<'a> {
 
     // ───────────────────────────── modules ───────────────────────────
 
+    /// The forms after `export` that look nearly right and that Flow explains.
+    fn check_export_head(&mut self) -> PResult<()> {
+        let Tok::Ident(word) = self.tok.tok.clone() else { return Ok(()) };
+        if !matches!(word.as_str(), "async" | "opaque" | "type" | "interface") {
+            return Ok(());
+        }
+        let next = self.peek()?;
+        let follows = |names: &[&str]| matches!(&next.tok, Tok::Ident(n) if names.contains(&n.as_str()));
+        match word.as_str() {
+            "async" if next.nl_before || !follows(&["function", "component", "hook"]) => {
+                self.unexpected_expecting("a declaration, statement or export specifiers")
+            }
+            "opaque" if !follows(&["type"]) => {
+                self.next()?;
+                self.unexpected_expecting("the token `type`")
+            }
+            "type" if self.opts.enums && follows(&["enum"]) => self.error(
+                "Cannot export an enum with `export type`, try `export enum E {}` or `module.exports = E;` instead.",
+                self.tok.start,
+            ),
+            "interface" if self.opts.types && !matches!(next.tok, Tok::Ident(_)) => {
+                self.next()?;
+                self.unexpected_expecting("an identifier")
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn parse_module_source(&mut self) -> PResult<Node> {
         let start = self.tok.start;
         if let Tok::Str(s) = self.tok.tok.clone() {
@@ -1653,7 +1845,7 @@ impl<'a> Parser<'a> {
             let raw = self.src[start..self.prev_end].to_string();
             return Ok(self.node(start, Kind::str_lit(s, raw)));
         }
-        self.unexpected()
+        self.unexpected_expecting("a string")
     }
 
     /// `with { type: 'json' }` (or the older `assert { ... }`), if present.
@@ -1674,7 +1866,11 @@ impl<'a> Parser<'a> {
             let value = self.parse_module_source()?;
             attrs.push(self.node(s, Kind::ImportAttribute { key: Box::new(key), value: Box::new(value) }));
             if !self.is("}") {
-                self.expect(",")?;
+                if matches!(self.tok.tok, Tok::Ident(_) | Tok::Str(_)) {
+                    self.complain("Missing comma between import attributes", self.tok.start)?;
+                } else {
+                    self.list_comma("}")?;
+                }
             }
         }
         self.next()?;
@@ -1702,6 +1898,9 @@ impl<'a> Parser<'a> {
             self.check_type_name(&id, true)?;
             Ok(id)
         } else {
+            if matches!(&self.tok.tok, Tok::Ident(name) if is_reserved(name)) {
+                return self.reserved_word();
+            }
             let id = self.parse_ident()?;
             // Import bindings are module code, hence strict.
             if matches!(&id.kind, Kind::Identifier { name, .. } if is_strict_reserved(name)) {
@@ -1775,6 +1974,37 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// The only import phase is `import defer * as ns`; other `import <word> <name>` forms get
+    /// Flow's phase errors.
+    fn check_import_phase(&mut self) -> PResult<Option<String>> {
+        let Tok::Ident(word) = self.tok.tok.clone() else { return Ok(None) };
+        if word == "type" || word == "typeof" {
+            return Ok(None);
+        }
+        let snap = self.snapshot();
+        let at = self.tok.start;
+        self.next()?;
+        let binding_follows = match &self.tok.tok {
+            Tok::Ident(next) if next == "from" => self.peek()?.tok == Tok::Ident("from".into()),
+            Tok::Ident(_) => true,
+            Tok::Punct("{") => word == "defer",
+            _ => false,
+        };
+        let name_at = self.tok.start;
+        self.restore(snap);
+        if !binding_follows {
+            return Ok(None);
+        }
+        if word == "defer" {
+            self.complain("Only `import defer * as ns from \"module\"` is valid", name_at)?;
+        } else {
+            self.complain(format!("The `{word}` import phase is not supported."), at)?;
+        }
+        self.next()?;
+        // Flow keeps a misused `defer` as the phase.
+        Ok((word == "defer").then_some(word))
+    }
+
     fn parse_import_at(&mut self, start: usize, is_export: bool) -> PResult<Node> {
         self.next()?; // `import`
         let mut specifiers = Vec::new();
@@ -1791,6 +2021,7 @@ impl<'a> Parser<'a> {
             ));
         }
 
+        phase = self.check_import_phase()?;
         if self.is_kw("defer") && self.peek()?.tok == Tok::Punct("*") {
             phase = Some("defer".to_string());
             self.next()?;
@@ -1801,6 +2032,7 @@ impl<'a> Parser<'a> {
             let is_kind = match &nx.tok {
                 Tok::Punct(p) => matches!(*p, "{" | "*"),
                 Tok::Ident(n) => n != "from",
+                Tok::Str(_) => true,
                 _ => false,
             };
             if is_kind {
@@ -1811,6 +2043,9 @@ impl<'a> Parser<'a> {
 
         let mut more = true;
         let type_import = import_kind != "value";
+        if type_import && matches!(self.tok.tok, Tok::Str(_)) {
+            return self.unexpected_expecting("an identifier");
+        }
         if self.at_ident() || (type_import && matches!(self.tok.tok, Tok::Ident(_))) {
             let s = self.tok.start;
             let local = self.parse_import_local(type_import)?;
@@ -1841,7 +2076,7 @@ impl<'a> Parser<'a> {
                     let imported = self.parse_module_export_name()?;
                     let type_spec = type_import || kind.is_some();
                     if matches!(&imported.kind, Kind::Identifier { name, .. } if name == "typeof") {
-                        return self.error("Unexpected token `typeof`", imported.start);
+                        self.complain("Unexpected reserved word", imported.start)?;
                     }
                     let local = if self.eat_kw("as")? {
                         self.parse_import_local(type_spec)?
@@ -1866,7 +2101,11 @@ impl<'a> Parser<'a> {
                         },
                     ));
                     if !self.is("}") {
-                        self.expect(",")?;
+                        if matches!(self.tok.tok, Tok::Ident(_) | Tok::Str(_)) {
+                            self.complain("Missing comma between import specifiers", self.tok.start)?;
+                        } else {
+                            self.list_comma("}")?;
+                        }
                     }
                 }
                 self.next()?;
@@ -1922,6 +2161,9 @@ impl<'a> Parser<'a> {
             self.decorators_outside = false;
         }
 
+        // Flow reports a duplicate export at what follows `export`.
+        let after_export = self.tok.start;
+        self.check_export_head()?;
         if self.eat_kw("default")? {
             let dstart = self.tok.start;
             let declaration = if self.is_kw("function") {
@@ -1953,9 +2195,11 @@ impl<'a> Parser<'a> {
                 } else {
                     self.parse_hook(dstart, true)?
                 }
+            } else if !self.opts.types && self.is_kw("interface") && self.ident_follows()? {
+                return self.error("Interfaces are not allowed in untyped mode", self.tok.start);
             } else if self.opts.types && self.is_kw("interface") && self.ident_follows()? {
                 self.parse_interface(dstart, false)?
-            } else if self.is_kw("record") && self.ident_follows()? {
+            } else if self.opts.records && self.is_kw("record") && self.ident_follows()? {
                 self.parse_record_declaration(dstart)?
             } else if (self.is_kw("component") || self.is_kw("hook")) && self.ident_follows()? {
                 if self.is_kw("component") {
@@ -1981,7 +2225,7 @@ impl<'a> Parser<'a> {
                     },
                 ));
             }
-            self.record_export("default", start, false)?;
+            self.record_export("default", after_export, false)?;
             let export_kind =
                 if matches!(declaration.kind, Kind::InterfaceDeclaration { .. }) { "type" } else { "value" };
             return Ok(self.node(
@@ -2034,7 +2278,7 @@ impl<'a> Parser<'a> {
                 if self.is("*") {
                     self.next()?;
                     if self.is_kw("as") {
-                        return self.unexpected();
+                        return self.unexpected_expecting("the identifier `from`");
                     }
                     let exported =
                         if self.eat_kw("as")? { Some(Box::new(self.parse_module_export_name()?)) } else { None };
@@ -2067,7 +2311,11 @@ impl<'a> Parser<'a> {
                     },
                 ));
                 if !self.is("}") {
-                    self.expect(",")?;
+                    if matches!(self.tok.tok, Tok::Ident(_) | Tok::Str(_)) {
+                        self.complain("Missing comma between export specifiers", self.tok.start)?;
+                    } else {
+                        self.list_comma("}")?;
+                    }
                 }
             }
             self.next()?;
@@ -2103,16 +2351,25 @@ impl<'a> Parser<'a> {
             ));
         }
 
+        let mut head = String::new();
         let declaration = if self.is_kw("type") && self.opts.types && matches!(self.peek()?.tok, Tok::Ident(_)) {
             // `export type var = …`: Flow lets exported aliases use reserved words as names.
             let alias_start = self.tok.start;
             self.parse_type_alias(alias_start, true)?
         } else {
-            self.parse_statement()?
+            head = self.describe_token();
+            self.parse_statement().map_err(|mut e| {
+                if head == "token `class`" && e.message == "Unexpected token `{`, expected an identifier" {
+                    e.message.push_str(". When exporting a class as a named export, you must specify a class name. Did you mean `export default class ...`?");
+                }
+                e
+            })?
         };
         if !is_exportable_declaration(&declaration) {
-            return self
-                .error("Unexpected token, expected a declaration, statement or export specifiers", declaration.start);
+            return self.error(
+                format!("Unexpected {head}, expected a declaration, statement or export specifiers"),
+                declaration.start,
+            );
         }
         if matches!(
             declaration.kind,
@@ -2153,7 +2410,8 @@ impl<'a> Parser<'a> {
                 if binds_value && is_strict_reserved(&n) {
                     self.early("Use of reserved word in strict mode", pos)?;
                 }
-                self.record_export(&n, pos, export_kind == "type")?;
+                let at = if matches!(declaration.kind, Kind::VariableDeclaration { .. }) { pos } else { after_export };
+                self.record_export(&n, at, export_kind == "type")?;
             }
         }
         Ok(self.node(
@@ -2239,6 +2497,10 @@ impl<'a> Parser<'a> {
                     _ => Ok(()),
                 }
             }
+            None if kw == "break" && self.breakable_depth == 0 && self.in_match_case => self.early(
+                "Illegal break statement. `break` statements are not required in `match` statements, as unlike `switch` statements, `match` statement cases do not fall-through by default.",
+                pos,
+            ),
             None if kw == "break" && self.breakable_depth == 0 => self.early("Illegal break statement.", pos),
             None if kw == "continue" && self.loop_depth == 0 => self.early("Illegal continue statement", pos),
             None => Ok(()),
@@ -2281,7 +2543,12 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 if kind == "const" {
-                    self.early("Const must be initialized", d.start)?;
+                    let what = if matches!(id.kind, Kind::ObjectPattern { .. } | Kind::ArrayPattern { .. }) {
+                        "Destructuring assignment must be initialized"
+                    } else {
+                        "Const must be initialized"
+                    };
+                    self.early(what, d.start)?;
                 } else if matches!(id.kind, Kind::ObjectPattern { .. } | Kind::ArrayPattern { .. }) {
                     self.early("Destructuring assignment must be initialized", d.start)?;
                 }
@@ -2292,6 +2559,10 @@ impl<'a> Parser<'a> {
 
     /// Getters take no parameters; setters take exactly one (not a rest).
     pub(super) fn check_accessor_params(&self, kind: &str, params: &[Node], pos: usize) -> PResult<()> {
+        if (kind == "get" || kind == "set") && params.iter().any(is_this_param) {
+            let which = if kind == "get" { "getter" } else { "setter" };
+            self.early(format!("A {which} cannot have a `this` parameter."), pos)?;
+        }
         match kind {
             "get" if !params.is_empty() => self.early("Getter should have no parameters", pos),
             "set" if params.len() != 1 => self.early("Setter should have exactly one parameter", pos),
@@ -2366,4 +2637,14 @@ impl<'a> Parser<'a> {
         let body = body?;
         Ok(self.node(start, Kind::LabeledStatement { label: Box::new(label), body: Box::new(body) }))
     }
+}
+
+const DEFINITE_WITH_INITIALIZER: &str =
+    "Declarations with initializers cannot also have definite assignment assertions.";
+const DEFINITE_WITHOUT_TYPE: &str = "Declarations with definite assignment assertions must also have type annotations.";
+const DEFINITE_NOT_ON_VARIABLE: &str = "A definite assignment assertion `!` is not permitted in this context. It can only be used on a `let` or `var` declaration, and not in the head of a `for` loop, a `declare` statement, a declaration file, or a `declare module` or `declare namespace` body.";
+const DEFINITE_NOT_ON_FIELD: &str = "A definite assignment assertion `!` is not permitted in this context. It cannot be used on a `declare`, `static` or `abstract` field, in a declaration file, or in a `declare module` or `declare namespace` body.";
+
+fn is_constructor(member: &Node) -> bool {
+    matches!(&member.kind, Kind::MethodDefinition { kind, .. } if kind == "constructor")
 }

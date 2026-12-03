@@ -67,6 +67,29 @@ fn after_closers(src: &str, mut i: usize) -> usize {
 }
 
 pub fn strip_types(src: &str, ast: &Value) -> Stripped {
+    rewrite(src, ast, Vec::new()).0
+}
+
+/// A change to the source: `text` replaces `start..end`, or blanks it when `None`.
+pub(crate) struct Edit {
+    start: usize,
+    end: usize,
+    text: Option<String>,
+}
+
+impl Edit {
+    pub(crate) fn blank(start: usize, end: usize) -> Edit {
+        Edit { start, end, text: None }
+    }
+
+    pub(crate) fn replace(start: usize, end: usize, text: String) -> Edit {
+        Edit { start, end, text: Some(text) }
+    }
+}
+
+/// Strip types and apply `extra` edits. A replacement swallows any blanking inside it. Also returns
+/// `(output offset, input offset)` pairs, one at the start of each word that was kept or written.
+pub(crate) fn rewrite(src: &str, ast: &Value, extra: Vec<Edit>) -> (Stripped, Vec<(usize, usize)>) {
     let mut blanks: Vec<(usize, usize)> = Vec::new();
     let mut unsupported = Vec::new();
     let mut flatten: Vec<(usize, usize)> = Vec::new();
@@ -152,26 +175,52 @@ pub fn strip_types(src: &str, ast: &Value) -> Stripped {
             _ => {}
         }
     });
-    blanks.sort_unstable();
+    let mut edits = extra;
+    edits.extend(blanks.into_iter().map(|(s, e)| Edit::blank(s, e)));
+    // At the same offset an insertion comes first, then the longest range.
+    edits.sort_by_key(|e| (e.start, e.end != e.start, std::cmp::Reverse(e.end)));
     let mut out = String::with_capacity(src.len());
+    let mut segments = Vec::new();
     let mut pos = 0;
-    for (s, e) in blanks {
-        if e <= pos || s >= src.len() {
+    for edit in edits {
+        let insertion = edit.start == edit.end;
+        if (!insertion && edit.end <= pos) || edit.start > src.len() || (insertion && edit.start < pos) {
             continue;
         }
-        let s = s.max(pos);
-        let e = e.min(src.len());
+        let s = edit.start.max(pos);
+        let e = edit.end.min(src.len()).max(s);
         if !src.is_char_boundary(s) || !src.is_char_boundary(e) {
             continue;
         }
-        out.push_str(&src[pos..s]);
-        for (off, c) in src[s..e].char_indices() {
-            let at = s + off;
-            let flat = flatten.iter().any(|&(fs, fe)| at >= fs && at < fe);
-            out.push(if !flat && matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') { c } else { ' ' });
+        keep(&mut out, &mut segments, src, pos, s);
+        match edit.text {
+            Some(text) => {
+                segments.push((out.len(), s));
+                out.push_str(&text);
+            }
+            None => {
+                for (off, c) in src[s..e].char_indices() {
+                    let at = s + off;
+                    let flat = flatten.iter().any(|&(fs, fe)| at >= fs && at < fe);
+                    out.push(if !flat && matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') { c } else { ' ' });
+                }
+            }
         }
         pos = e;
     }
-    out.push_str(&src[pos..]);
-    Stripped { code: out, unsupported }
+    keep(&mut out, &mut segments, src, pos, src.len());
+    (Stripped { code: out, unsupported }, segments)
+}
+
+/// Copy `src[from..to]`, noting where each word and punctuator in it came from.
+fn keep(out: &mut String, segments: &mut Vec<(usize, usize)>, src: &str, from: usize, to: usize) {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut previous = None;
+    for (i, c) in src[from..to].char_indices() {
+        if !c.is_whitespace() && !previous.is_some_and(|p| word(p) && word(c)) {
+            segments.push((out.len() + i, from + i));
+        }
+        previous = Some(c);
+    }
+    out.push_str(&src[from..to]);
 }

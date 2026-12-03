@@ -97,6 +97,45 @@ fn comment_interning() {
 }
 
 #[test]
+fn comment_interning_statement_headers_and_calls() {
+    // Each expectation was checked against Flow's own parser (the `comment_interning` fixtures).
+    let attach = |src: &str| {
+        let mut v = json(src);
+        intern_comments(&mut v, src);
+        v
+    };
+    let text = |c: &Value| c["value"].as_str().unwrap().trim().to_string();
+    let names = |x: &Value| x.as_array().map(|a| a.iter().map(text).collect::<Vec<_>>()).unwrap_or_default();
+
+    // Between a statement's keyword and `(` the statement takes the comment; after `)` the body does.
+    let v = attach("while /* kw */ (/* t */ true /* e */) /* body */ {}");
+    let w = &v["body"][0];
+    assert_eq!(names(&w["leadingComments"]), ["kw"]);
+    assert_eq!(names(&w["body"]["leadingComments"]), ["body"]);
+    assert_eq!(names(&w["test"]["leadingComments"]), ["t"]);
+    assert_eq!(names(&w["test"]["trailingComments"]), ["e"]);
+
+    // Between the callee and the argument list the call takes the comment.
+    let v = attach("f /* args */ (1);");
+    assert_eq!(names(&v["body"][0]["expression"]["leadingComments"]), ["args"]);
+
+    // A parenthesised expression statement's trailing comment goes to the expression.
+    let v = attach("(x = 1) /* t */\nx;");
+    assert_eq!(names(&v["body"][0]["expression"]["trailingComments"]), ["t"]);
+    assert!(v["body"][0].get("trailingComments").is_none());
+
+    // A record property's comment is kept on its key too.
+    let v = attach("record R {\n  /* p */\n  a: string,\n}");
+    let prop = &v["body"][0]["body"]["elements"][0];
+    assert_eq!(names(&prop["leadingComments"]), ["p"]);
+    assert_eq!(names(&prop["key"]["leadingComments"]), ["p"]);
+
+    // A shebang does not stop the docblock from belonging to the program.
+    let v = attach("#!/usr/bin/env node\n/** @flow */\n'use strict';");
+    assert_eq!(names(&v["leadingComments"]), ["* @flow"]);
+}
+
+#[test]
 fn real_world_regressions() {
     // Combining marks and other ID_Continue characters.
     json("x = { भारतम्: 1 };");
@@ -114,6 +153,130 @@ fn flow_style_error_messages() {
     assert_eq!(m("a b"), "Unexpected identifier, expected the end of an expression statement (`;`)");
     assert_eq!(m("f(1 2)"), "Unexpected number, expected the token `,`");
     assert_eq!(m("type T = ;"), "Unexpected token `;`, expected a type");
-    assert_eq!(m("foo("), "Unexpected end of input");
+    assert_eq!(m("foo("), "Unexpected end of input, expected the token `)`");
+    assert_eq!(m("foo(a"), "Unexpected end of input, expected the token `,`");
     assert_eq!(m("break;"), "Illegal break statement.");
+}
+
+#[test]
+fn match_and_records_can_be_switched_off() {
+    // Each expectation was checked against flow-parser 0.342 with the two `enable*` switches off.
+    let off = ParseOptions { pattern_matching: false, records: false, ..ParseOptions::default() };
+    for src in [
+        "match (x) { 1 => 2 };",
+        "const a = match (x) { 1 => 2 };",
+        "match (x) { 1 => {} }",
+        "record R { a: number }",
+        "record R<T> implements I { a: T }",
+        "export record R {}",
+        "export default record R {}",
+        "const r = R {a: 1};",
+        "record\nR {}",
+        "record of {}",
+        "if (a) record R {}",
+        "label: record R {}",
+        "x = a.b {a:1}",
+    ] {
+        assert!(parse_with(src, &off).is_err(), "{src} should be rejected");
+    }
+    for src in ["match(x);", "match (x)\n{ a }", "match: for (;;) {}", "const r = R<T> {a: 1};", "var match, record;"] {
+        parse_with(src, &off).unwrap_or_else(|e| panic!("{src}: {}", e.message));
+    }
+    // The switches are independent.
+    let no_match = ParseOptions { pattern_matching: false, ..ParseOptions::default() };
+    parse_with("record R {}", &no_match).unwrap();
+    let no_records = ParseOptions { records: false, ..ParseOptions::default() };
+    parse_with("match (x) { 1 => {} }", &no_records).unwrap();
+}
+
+#[test]
+fn first_errors_match_flow() {
+    // Message and zero-based column of the first error, as flow-parser 0.342 reports them.
+    for (src, column, message) in [
+        ("var enum = 1;", 4, "Unexpected reserved word"),
+        ("function this() {}", 9, "Unexpected token `this`, expected an identifier"),
+        ("x = \"abc", 5, "Unexpected token ILLEGAL"),
+        ("x = 3abc", 4, "Unexpected token ILLEGAL"),
+        ("x = 1__2", 5, "Unexpected identifier, expected the end of an expression statement (`;`)"),
+        ("var y = 1_;", 9, "Unexpected identifier, expected the token `;`"),
+        ("if (a) {", 8, "Unexpected end of input, expected the token `}`"),
+        ("x = [1", 6, "Unexpected end of input, expected the token `,`"),
+        ("import {a", 9, "Unexpected end of input, expected the token `}`"),
+        ("x = `a${1", 9, "Unexpected end of input, expected a template literal part"),
+        (
+            "a ?? b || c",
+            7,
+            "Unexpected token `||`. Parentheses are required to combine `??` with `&&` or `||` expressions.",
+        ),
+        (
+            "a || b ?? c",
+            7,
+            "Unexpected token `??`. Parentheses are required to combine `??` with `&&` or `||` expressions.",
+        ),
+        ("match () {}", 6, "`match` argument must not be empty"),
+        ("import x from;", 13, "Unexpected token `;`, expected a string"),
+        ("import source x from \"y\";", 7, "The `source` import phase is not supported."),
+    ] {
+        let e = parse(src).expect_err(src);
+        assert_eq!((e.line_col(src).1 - 1, e.message.as_str()), (column, message), "{src}");
+    }
+    // The new checks must not reject valid code.
+    for src in [
+        "match();",
+        "match(...a);",
+        "match()\n{}",
+        "import source from \"m\";",
+        "import source, { x } from \"m\";",
+        "import defer * as ns from \"m\";",
+        "import defer from \"m\";",
+        "import from from \"m\";",
+        "x = 1_000 + 0x1_F;",
+    ] {
+        parse(src).unwrap_or_else(|e| panic!("{src}: {}", e.message));
+    }
+}
+
+#[test]
+fn first_errors_in_types_and_jsx_match_flow() {
+    for (src, column, message) in [
+        ("type T = [foo string]", 14, "Unexpected token `string`, expected the token `,`"),
+        ("type T<U V> = number", 9, "Unexpected identifier, expected the token `,`"),
+        ("type T<()> = number", 7, "Unexpected token `(`, expected the token `>`"),
+        ("type T = {a: number b: number}", 20, "Unexpected identifier, expected the token `,`"),
+        (
+            "type T = {a: string}.a;",
+            20,
+            "Invalid indexed access. Indexed access uses bracket notation. Use the format `T[K]`.",
+        ),
+        ("x = <a></>", 7, "Expected corresponding JSX closing tag for a"),
+        ("x = <a><b></a>", 8, "JSX element b has no corresponding closing tag."),
+        ("let a!;", 5, "Declarations with definite assignment assertions must also have type annotations."),
+        (
+            "((this: string) => {});",
+            2,
+            "Arrow functions cannot have a `this` parameter; arrow functions automatically bind `this` when declared.",
+        ),
+        ("function* g() { (x = yield) => 1 }", 21, "Yield expression not allowed in formal parameter"),
+        (
+            "component A(a: T): R {}",
+            17,
+            "Components use `renders` instead of `:` to annotate the render type of a component.",
+        ),
+    ] {
+        let e = parse(src).expect_err(src);
+        assert_eq!((e.line_col(src).1 - 1, e.message.as_str()), (column, message), "{src}");
+    }
+    // Close to each rule, but valid.
+    for src in [
+        "type T = [foo?: string, +bar: number, readonly string[]]",
+        "type T<U, V = U> = V",
+        "x = <a><b></b></a>; y = a < b; z = <a/>;",
+        "let a!: number;",
+        "class A { a!: number }",
+        "type F = (this: T) => void",
+        "(x = a) => x; async (x = 1) => await x;",
+        "for (var x in o) {}",
+    ] {
+        parse(src).unwrap_or_else(|e| panic!("{src}: {}", e.message));
+    }
 }

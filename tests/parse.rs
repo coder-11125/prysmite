@@ -622,15 +622,15 @@ fn error_messages_and_positions() {
     assert_eq!(err(src).line_col(src), (2, 12));
 
     assert!(err("foo(").message.contains("end of input"));
-    assert!(err("'abc").message.contains("Unterminated string"));
-    assert!(err("/* open").message.contains("Unterminated comment"));
-    assert!(err("`abc").message.contains("Unterminated template"));
+    assert!(err("'abc").message.contains("Unexpected token ILLEGAL"));
+    assert!(err("/* open").message.contains("Unexpected token ILLEGAL"));
+    assert!(err("`abc").message.contains("Unexpected token ILLEGAL"));
     assert!(err("<a></b>").message.contains("closing tag"));
-    assert!(err("1 = 2").message.contains("Invalid assignment target"));
+    assert!(err("1 = 2").message.contains("Invalid left-hand side in assignment"));
     assert!(err("a +").message.contains("end of input"));
     assert!(err("let [a = 1;").message.contains("expected"));
     assert!(err("try {}").message.contains("catch or finally"));
-    assert!(err("3in x").message.contains("directly after number"));
+    assert!(err("3in x").message.contains("Unexpected token ILLEGAL"));
 }
 
 #[test]

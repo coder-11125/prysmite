@@ -1,8 +1,10 @@
 //! A small Language Server (`prysmite --lsp`) over stdio: syntax diagnostics for every error in a file
-//! (using the recovering parser) and a document outline of declared types, components and hooks.
+//! (using the recovering parser), a document outline of declared types, components and hooks,
+//! go to definition, references, hover, folding ranges and semantic tokens. Everything is per file.
 
 use crate::api::{self, Request};
-use crate::loc::position;
+use crate::loc::{offset, position};
+use crate::{analysis, navigate};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
@@ -64,12 +66,100 @@ fn diagnostics(src: &str, req: &Request) -> Vec<Value> {
         .collect()
 }
 
+/// The tree, partial if there are errors, with byte offsets.
+fn tree_of(src: &str, req: &Request) -> Option<Value> {
+    let mut req = req.clone();
+    req.recover = true;
+    req.output = Default::default();
+    api::parse(src, &req).ast
+}
+
+/// Answer a request about one document. `None` if the method isn't one of these.
+fn answer(method: &str, params: &Value, src: &str, req: &Request) -> Option<Value> {
+    if !matches!(
+        method,
+        "textDocument/definition"
+            | "textDocument/references"
+            | "textDocument/hover"
+            | "textDocument/foldingRange"
+            | "textDocument/semanticTokens/full"
+    ) {
+        return None;
+    }
+    let Some(tree) = tree_of(src, req) else { return Some(Value::Null) };
+    if method == "textDocument/foldingRange" {
+        return Some(folding_ranges(src, &tree));
+    }
+    let resolution = analysis::resolve(&tree);
+    if method == "textDocument/semanticTokens/full" {
+        return Some(json!({ "data": encode_tokens(src, &navigate::semantic_tokens(&resolution)) }));
+    }
+    let at = &params["position"];
+    let (line, character) = (at["line"].as_u64()? as usize, at["character"].as_u64()? as usize);
+    let bindings = navigate::bindings_at(&resolution, offset(src, line, character));
+    let uri = &params["textDocument"]["uri"];
+    let location = |(start, end): (usize, usize)| json!({ "uri": uri, "range": range_json(src, start, end) });
+    Some(match method {
+        "textDocument/definition" => {
+            json!(bindings.iter().filter_map(|b| navigate::declaration(b)).map(location).collect::<Vec<_>>())
+        }
+        "textDocument/references" => {
+            let include = params["context"]["includeDeclaration"] == true;
+            let mut spans: Vec<(usize, usize)> = bindings
+                .iter()
+                .flat_map(|b| navigate::declaration(b).into_iter().filter(|_| include).chain(navigate::references(b)))
+                .collect();
+            spans.sort_unstable();
+            spans.dedup();
+            json!(spans.into_iter().map(location).collect::<Vec<_>>())
+        }
+        _ => {
+            let text: Vec<String> = bindings.iter().filter_map(|b| navigate::describe(b, &tree, src)).collect();
+            if text.is_empty() {
+                Value::Null
+            } else {
+                json!({ "contents": { "kind": "markdown", "value": format!("```js\n{}\n```", text.join("\n")) } })
+            }
+        }
+    })
+}
+
+fn folding_ranges(src: &str, tree: &Value) -> Value {
+    let mut lines: Vec<(usize, usize)> = navigate::folds(tree)
+        .into_iter()
+        .filter_map(|(start, end, has_closer)| {
+            let (first, _) = position(src, start);
+            let (last, _) = position(src, end);
+            // Leave the closing line showing.
+            let last = if has_closer { last.checked_sub(1)? } else { last };
+            (last > first).then_some((first, last))
+        })
+        .collect();
+    lines.sort_unstable();
+    // One fold per starting line: the longest.
+    lines.reverse();
+    lines.dedup_by_key(|l| l.0);
+    lines.reverse();
+    json!(lines.iter().map(|(a, b)| json!({ "startLine": a, "endLine": b })).collect::<Vec<_>>())
+}
+
+/// The protocol's relative encoding: line delta, column delta, length, type, modifiers.
+fn encode_tokens(src: &str, tokens: &[(usize, usize, usize)]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(tokens.len() * 5);
+    let (mut line, mut column) = (0, 0);
+    for &(start, end, token_type) in tokens {
+        let Some(text) = src.get(start..end) else { continue };
+        let (l, c) = position(src, start);
+        let delta = if l == line { c - column } else { c };
+        out.extend([l - line, delta, text.encode_utf16().count(), token_type, 0]);
+        (line, column) = (l, c);
+    }
+    out
+}
+
 fn symbols(src: &str, req: &Request) -> Vec<Value> {
-    let mut r = req.clone();
-    r.recover = true;
-    r.output = Default::default();
-    let Some(tree) = api::parse(src, &r).ast else { return vec![] };
-    let Ok(Value::Array(items)) = api::analyze(&tree, "types", "") else { return vec![] };
+    let Some(tree) = tree_of(src, req) else { return vec![] };
+    let Ok(Value::Array(items)) = api::analyze(&tree, src, "types", "") else { return vec![] };
     items
         .iter()
         .filter_map(|t| {
@@ -117,7 +207,18 @@ pub fn serve(input: impl Read, mut out: impl Write) -> i32 {
                 send(
                     &mut out,
                     &json!({ "jsonrpc": "2.0", "id": id, "result": {
-                        "capabilities": { "textDocumentSync": 1, "documentSymbolProvider": true },
+                        "capabilities": {
+                            "textDocumentSync": 1,
+                            "documentSymbolProvider": true,
+                            "definitionProvider": true,
+                            "referencesProvider": true,
+                            "hoverProvider": true,
+                            "foldingRangeProvider": true,
+                            "semanticTokensProvider": {
+                                "legend": { "tokenTypes": navigate::TOKEN_TYPES, "tokenModifiers": [] },
+                                "full": true
+                            }
+                        },
                         "serverInfo": { "name": "prysmite", "version": env!("CARGO_PKG_VERSION") }
                     }}),
                 );
@@ -161,6 +262,13 @@ pub fn serve(input: impl Read, mut out: impl Write) -> i32 {
             }
             "exit" => return if shutdown { 0 } else { 1 },
             _ => {
+                let document = params["textDocument"]["uri"].as_str().and_then(|u| docs.get(u));
+                if let (Some(id), Some(src)) = (&id, document) {
+                    if let Some(result) = answer(method, params, src, &req) {
+                        send(&mut out, &json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+                        continue;
+                    }
+                }
                 // Requests we don't implement must still be answered.
                 if let (Some(id), false) = (id, method.is_empty()) {
                     send(

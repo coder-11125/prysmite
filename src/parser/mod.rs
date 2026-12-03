@@ -4,6 +4,7 @@
 use crate::ast::*;
 use crate::error::{PResult, ParseError};
 use crate::lexer::{Lexer, Tok, Token};
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 mod decl;
@@ -36,6 +37,11 @@ pub struct ParseOptions {
     pub decorators: bool,
     /// Parse `enum` declarations.
     pub enums: bool,
+    /// Parse `match` expressions and statements (Flow's `pattern_matching`). Off, `match` is an
+    /// ordinary identifier.
+    pub pattern_matching: bool,
+    /// Parse `record` declarations and expressions (Flow's `records`).
+    pub records: bool,
     /// Parse Flow comment types: `/*: T */`, `/*:: code */` and `/*flow-include code */`.
     /// Flow's own parser does; the npm `flow-parser` package leaves them as plain comments.
     pub comment_types: bool,
@@ -65,6 +71,8 @@ impl Default for ParseOptions {
             components: true,
             decorators: true,
             enums: true,
+            pattern_matching: true,
+            records: true,
             es_extras: false,
             oxc_type_rules: false,
             native_ranges: false,
@@ -144,6 +152,9 @@ pub(crate) fn is_strict_reserved(name: &str) -> bool {
     STRICT_RESERVED.contains(&name)
 }
 
+/// Tolerated errors in a row at one position before parsing gives up on the statement.
+const MAX_ERRORS_IN_PLACE: u32 = 3;
+
 /// Words Flow refuses as type names (other keywords parse as ordinary type identifiers).
 pub(crate) fn is_non_type_word(name: &str) -> bool {
     matches!(
@@ -213,6 +224,8 @@ pub(crate) struct Snapshot {
     no_anon_fn_type: bool,
     fn_ctx: u8,
     depth: usize,
+    nerrors: usize,
+    jsx_open: usize,
 }
 
 pub struct Parser<'a> {
@@ -254,13 +267,31 @@ pub struct Parser<'a> {
     pub(crate) last_body_strict: bool,
     /// Error-recovery mode: collect errors and resynchronize at statement boundaries.
     pub(crate) recover: bool,
-    pub(crate) errors: Vec<ParseError>,
+    /// Types were switched on for the rest of a statement by `untyped_complaint`.
+    pub(crate) untyped_override: bool,
+    /// Errors kept while recovering. A `RefCell` because early errors are found by `&self` checks.
+    pub(crate) errors: RefCell<Vec<ParseError>>,
     /// Disallow `Name { ... }` record expressions (class heritage clauses).
     pub(crate) no_record: bool,
     /// Inside a class body or an object-literal method (where `super` is meaningful).
     pub(crate) super_ok: bool,
     /// Inside the initializer of a `const`/`let` declaration, where Flow rejects `let` as an identifier.
     pub(crate) no_let_ident: bool,
+    /// Inside declarators that can't take a definite assignment assertion (`const`, `for` heads).
+    pub(crate) no_definite: bool,
+    /// While above zero, early errors are collected instead of failing the attempt in progress.
+    pub(crate) deferring: u32,
+    /// Above zero while trying one reading of the source with another to fall back on, where a
+    /// mismatch has to fail the attempt even when recovering.
+    pub(crate) speculating: u32,
+    /// Where the last tolerated error was, and how many in a row were there.
+    pub(crate) stalled: (usize, u32),
+    /// The JSX elements being read, outermost first: tag name and where it starts.
+    pub(crate) jsx_open: Vec<(String, usize)>,
+    /// Inside a `match` statement's case body, where `break` needs explaining.
+    pub(crate) in_match_case: bool,
+    /// The next expression statement is a `match` case body, where `,` ends it.
+    pub(crate) single_expression: bool,
     /// `{ a = 1 }` shorthand initializers seen so far; they must end up inside a pattern.
     pub(crate) cover_inits: usize,
     /// The next assignment-expression is an array element or property value (it may still
@@ -296,7 +327,7 @@ impl<'a> Parser<'a> {
         let mut lx = Lexer::new(src);
         lx.comment_types = opts.comment_types && opts.types;
         let tok = lx.next_token()?;
-        Ok(Parser {
+        let parser = Parser {
             src,
             lx,
             tok,
@@ -320,11 +351,19 @@ impl<'a> Parser<'a> {
             parenthesized: HashSet::new(),
             last_body_strict: false,
             recover: false,
-            errors: Vec::new(),
+            untyped_override: false,
+            errors: RefCell::default(),
             no_record: false,
             ambient: false,
             super_ok: false,
             no_let_ident: false,
+            no_definite: false,
+            deferring: 0,
+            speculating: 0,
+            stalled: (usize::MAX, 0),
+            jsx_open: Vec::new(),
+            in_match_case: false,
+            single_expression: false,
             cover_inits: 0,
             pattern_candidate: false,
             private_scopes: Vec::new(),
@@ -338,20 +377,24 @@ impl<'a> Parser<'a> {
             fn_params_end: 0,
             no_infer_bound: false,
             depth: 0,
-        })
+        };
+        Ok(parser)
     }
 
     /// Parse in recovery mode (see [`crate::parse_recovering`]).
     pub fn parse_program_recovering(mut self) -> crate::Recovered {
         self.recover = true;
-        let body = match self.parse_stmt_list_until_eof() {
+        let body = match self.take_soft_errors().and_then(|()| self.parse_stmt_list_until_eof()) {
             Ok(b) => b,
             Err(e) => {
-                self.errors.push(e);
+                let errors = self.errors.get_mut();
+                if !errors.contains(&e) {
+                    errors.push(e);
+                }
                 Vec::new()
             }
         };
-        let errors = std::mem::take(&mut self.errors);
+        let errors = self.errors.take();
         let comments = std::mem::take(&mut self.lx.comments);
         let interpreter = self.interpreter_directive();
         let source_type = Self::source_type_of(&body);
@@ -395,6 +438,7 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_program(mut self) -> PResult<Node> {
+        self.take_soft_errors()?;
         let body = self.parse_stmt_list_until_eof()?;
         let comments = std::mem::take(&mut self.lx.comments);
         let interpreter = self.interpreter_directive();
@@ -421,6 +465,8 @@ impl<'a> Parser<'a> {
             no_anon_fn_type: self.no_anon_fn_type,
             fn_ctx: self.fn_ctx,
             depth: self.depth,
+            nerrors: self.errors.borrow().len(),
+            jsx_open: self.jsx_open.len(),
         }
     }
 
@@ -432,6 +478,7 @@ impl<'a> Parser<'a> {
             top.refs.truncate(s.private_refs);
         }
         self.lx.pos = s.pos;
+        self.lx.soft_errors.clear();
         self.lx.comments.truncate(s.ncomments);
         self.tok = s.tok;
         self.prev_end = s.prev_end;
@@ -442,6 +489,9 @@ impl<'a> Parser<'a> {
         self.no_anon_fn_type = s.no_anon_fn_type;
         self.fn_ctx = s.fn_ctx;
         self.depth = s.depth;
+        self.jsx_open.truncate(s.jsx_open);
+        // Whatever an abandoned attempt reported never happened.
+        self.errors.get_mut().truncate(s.nerrors);
     }
 
     /// Enter one level of syntactic nesting (pair with [`Parser::leave`]).
@@ -470,6 +520,19 @@ impl<'a> Parser<'a> {
     pub(crate) fn next(&mut self) -> PResult<()> {
         self.prev_end = self.tok.end;
         self.tok = self.lx.next_token()?;
+        self.take_soft_errors()
+    }
+
+    /// Errors the lexer found in a token it still produced: reported, and parsing goes on, when
+    /// recovering; otherwise the first one stops the parse.
+    fn take_soft_errors(&mut self) -> PResult<()> {
+        if self.lx.soft_errors.is_empty() {
+            return Ok(());
+        }
+        let errors = std::mem::take(&mut self.lx.soft_errors);
+        for e in errors {
+            self.tolerate(e)?;
+        }
         Ok(())
     }
 
@@ -486,7 +549,7 @@ impl<'a> Parser<'a> {
         self.lx.pos = pos;
         self.prev_end = pos;
         self.tok = self.lx.next_token()?;
-        Ok(())
+        self.take_soft_errors()
     }
 
     pub(crate) fn node(&self, start: usize, kind: Kind) -> Node {
@@ -502,7 +565,7 @@ impl<'a> Parser<'a> {
             Tok::Str(_) => "string".to_string(),
             Tok::Regex { .. } => "regexp".to_string(),
             Tok::Ident(w) if !is_flow_keyword_token(w) => "identifier".to_string(),
-            Tok::Private(_) => "identifier".to_string(),
+            Tok::Private(_) => "token `#`".to_string(),
             _ => format!("token `{}`", &self.src[self.tok.start..self.tok.end]),
         }
     }
@@ -516,17 +579,74 @@ impl<'a> Parser<'a> {
         Err(ParseError::new(format!("Unexpected {}, expected {}", self.describe_token(), what), self.tok.start))
     }
 
+    /// Where a name was needed. A `#` set apart from its name gets Flow's own message.
+    pub(crate) fn expected_name<T>(&self) -> PResult<T> {
+        let rest = &self.src[self.tok.end..];
+        let spaced = rest.starts_with(char::is_whitespace) && rest.trim_start().starts_with(crate::lexer::is_id_start);
+        if self.is("#") && spaced {
+            return self.error("Unexpected whitespace between `#` and identifier", self.tok.start);
+        }
+        self.unexpected_expecting("an identifier")
+    }
+
+    /// Like `unexpected_expecting`, naming the token as Flow's type lexer does: only words that
+    /// mean something in a type are keywords there, so `class` is just an identifier.
+    pub(crate) fn type_unexpected<T>(&self, what: &str) -> PResult<T> {
+        let found = match &self.tok.tok {
+            Tok::Ident(w) if is_type_keyword(w) => format!("token `{w}`"),
+            Tok::Ident(_) => "identifier".to_string(),
+            _ => self.describe_token(),
+        };
+        self.error(format!("Unexpected {found}, expected {what}"), self.tok.start)
+    }
+
+    pub(crate) fn type_expect(&mut self, p: &str) -> PResult<()> {
+        if self.is(p) {
+            self.next()
+        } else {
+            let error = self.type_unexpected::<()>(&format!("the token `{p}`"));
+            self.skip_mismatch(error)
+        }
+    }
+
+    pub(crate) fn reserved_word<T>(&self) -> PResult<T> {
+        Err(ParseError::new("Unexpected reserved word", self.tok.start))
+    }
+
+    /// At the end of the file inside a construct that `closer` would end.
+    pub(crate) fn unclosed<T>(&self, closer: &str) -> PResult<T> {
+        self.unexpected_expecting(&format!("the token `{closer}`"))
+    }
+
+    /// The `,` between list items; at the end of the file Flow asks for the list's closer instead.
+    pub(crate) fn list_comma(&mut self, closer: &str) -> PResult<()> {
+        if self.is_eof() {
+            self.unclosed(closer)
+        } else {
+            self.expect(",")
+        }
+    }
+
     pub(crate) fn error<T>(&self, msg: impl Into<String>, pos: usize) -> PResult<T> {
         Err(ParseError::new(msg, pos))
     }
 
-    /// An early (semantic) error: reported only when `early_errors` is on.
+    /// An early (semantic) error: reported only when `early_errors` is on. The syntax around it
+    /// is well formed, so when recovering it is noted and parsing carries on, which keeps the
+    /// statement in the tree as Flow does.
     pub(crate) fn early(&self, msg: impl Into<String>, pos: usize) -> PResult<()> {
-        if self.opts.early_errors {
-            Err(ParseError::early(msg, pos))
-        } else {
-            Ok(())
+        if !self.opts.early_errors {
+            return Ok(());
         }
+        let error = ParseError::early(msg, pos);
+        if !self.recover && self.deferring == 0 {
+            return Err(error);
+        }
+        let mut errors = self.errors.borrow_mut();
+        if !errors.contains(&error) {
+            errors.push(error);
+        }
+        Ok(())
     }
 
     pub(crate) fn is(&self, p: &str) -> bool {
@@ -563,7 +683,68 @@ impl<'a> Parser<'a> {
         if self.is(p) {
             self.next()
         } else {
-            self.unexpected_expecting(&format!("the token `{p}`"))
+            let error = self.unexpected_expecting::<()>(&format!("the token `{p}`"));
+            self.skip_mismatch(error)
+        }
+    }
+
+    /// Run an attempt that may be abandoned.
+    pub(crate) fn speculate<R>(&mut self, attempt: impl FnOnce(&mut Self) -> R) -> R {
+        self.speculating += 1;
+        let result = attempt(self);
+        self.speculating -= 1;
+        result
+    }
+
+    /// When recovering, note the error and let the caller carry on, building what it can. Parsing
+    /// gives up on the statement if errors keep coming from one place.
+    pub(crate) fn tolerate(&mut self, error: ParseError) -> PResult<()> {
+        if !self.recover || self.speculating > 0 {
+            return Err(error);
+        }
+        self.stalled = if self.stalled.0 == error.pos { (error.pos, self.stalled.1 + 1) } else { (error.pos, 1) };
+        if self.stalled.1 > MAX_ERRORS_IN_PLACE {
+            return Err(error);
+        }
+        let errors = self.errors.get_mut();
+        if !errors.contains(&error) {
+            errors.push(error);
+        }
+        Ok(())
+    }
+
+    /// Type syntax where types are off. When recovering, Flow reports it and reads the rest as
+    /// types; types stay on until the statement ends.
+    pub(crate) fn untyped_complaint(&mut self, message: &str, pos: usize) -> PResult<()> {
+        self.complain(message, pos)?;
+        self.opts.types = true;
+        self.untyped_override = true;
+        Ok(())
+    }
+
+    /// A broken rule that leaves the parser able to continue exactly as if it held.
+    pub(crate) fn complain(&mut self, message: impl Into<String>, pos: usize) -> PResult<()> {
+        self.tolerate(ParseError::new(message, pos))
+    }
+
+    /// What Flow does about an expected token that isn't there: report it, and consume whatever
+    /// is there in its place.
+    fn skip_mismatch(&mut self, error: PResult<()>) -> PResult<()> {
+        let Err(error) = error else { return Ok(()) };
+        self.tolerate(error)?;
+        if self.is_eof() {
+            Ok(())
+        } else {
+            self.next()
+        }
+    }
+
+    /// The file ended inside a construct that `closer` would have ended. When recovering, the
+    /// construct is kept with what it has.
+    pub(crate) fn ran_out(&mut self, closer: &str) -> PResult<()> {
+        match self.unclosed::<()>(closer) {
+            Err(error) => self.tolerate(error),
+            ok => ok,
         }
     }
 
@@ -571,7 +752,9 @@ impl<'a> Parser<'a> {
         if self.is_kw(k) {
             self.next()
         } else {
-            self.error(format!("Expected `{}`", k), self.tok.start)
+            let reserved = matches!(&self.tok.tok, Tok::Ident(w) if is_reserved(w));
+            let what = if k == "from" && !reserved { "identifier" } else { "keyword" };
+            self.unexpected_expecting(&format!("the {what} `{k}`"))
         }
     }
 
@@ -580,7 +763,7 @@ impl<'a> Parser<'a> {
         if self.eat(";")? || self.is("}") || self.is_eof() || self.tok.nl_before {
             Ok(())
         } else {
-            self.unexpected_expecting("the token `;`")
+            self.missing_semicolon("the token `;`")
         }
     }
 
@@ -589,7 +772,20 @@ impl<'a> Parser<'a> {
         if self.eat(";")? || self.is("}") || self.is_eof() || self.tok.nl_before {
             Ok(())
         } else {
-            self.unexpected_expecting("the end of an expression statement (`;`)")
+            self.missing_semicolon("the end of an expression statement (`;`)")
+        }
+    }
+
+    /// When recovering, a missing `;` doesn't cost the statement before it: report it and read
+    /// the current token as the start of the next statement, as Flow does.
+    fn missing_semicolon(&mut self, what: &str) -> PResult<()> {
+        let error = self.unexpected_expecting::<()>(what);
+        match error {
+            Err(e) if self.recover => {
+                self.errors.get_mut().push(e);
+                Ok(())
+            }
+            other => other,
         }
     }
 
@@ -598,8 +794,12 @@ impl<'a> Parser<'a> {
     /// A non-reserved identifier (binding or reference).
     pub(crate) fn parse_ident(&mut self) -> PResult<Node> {
         if let Tok::Ident(name) = &self.tok.tok {
+            if name == "enum" {
+                return self.reserved_word();
+            }
             if is_reserved(name) {
-                return self.unexpected_expecting("an identifier");
+                let error = self.unexpected_expecting("an identifier");
+                return self.placeholder_name(error);
             }
             let name = name.clone();
             let start = self.tok.start;
@@ -635,7 +835,25 @@ impl<'a> Parser<'a> {
             self.next()?;
             return Ok(self.node(start, Kind::Identifier { name, type_annotation: None, optional: false }));
         }
-        self.unexpected_expecting("an identifier")
+        let error = self.expected_name::<Node>();
+        self.placeholder_name(error)
+    }
+
+    /// When recovering, stand in for a name that isn't there with whatever token is, and consume
+    /// it, as Flow does.
+    pub(crate) fn placeholder_name(&mut self, error: PResult<Node>) -> PResult<Node> {
+        let Err(error) = error else { return error };
+        self.tolerate(error)?;
+        let start = self.tok.start;
+        let name = match &self.tok.tok {
+            Tok::Ident(name) => name.clone(),
+            _ => String::new(),
+        };
+        if !self.is_eof() {
+            self.next()?;
+        }
+        let end = self.prev_end.max(start);
+        Ok(Node::new(Kind::Identifier { name, type_annotation: None, optional: false }, start, end))
     }
 
     /// Is the current token an identifier (not reserved)?
@@ -746,10 +964,24 @@ impl<'a> Parser<'a> {
         }
         let start_tok = self.tok.start;
         let snap_depth = self.depth;
-        match self.parse_statement() {
-            Ok(n) => Ok(Some(n)),
+        let types_before = self.opts.types;
+        let result = self.parse_statement();
+        if self.untyped_override {
+            self.untyped_override = false;
+            self.opts.types = types_before;
+        }
+        match result {
+            Ok(n) => {
+                if self.tok.start == start_tok && !self.is_eof() {
+                    self.advance_lenient(start_tok);
+                }
+                Ok(Some(n))
+            }
             Err(e) => {
-                self.errors.push(e);
+                let errors = self.errors.get_mut();
+                if !errors.contains(&e) {
+                    errors.push(e);
+                }
                 self.depth = snap_depth;
                 self.resync(start_tok);
                 Ok(None)
@@ -783,15 +1015,47 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The number of braces opened and not closed between two token boundaries.
+    fn open_braces(&self, from: usize, to: usize) -> usize {
+        let mut lexer = Lexer::new(self.src);
+        lexer.pos = from;
+        let mut depth = 0usize;
+        while let Ok(token) = lexer.next_token() {
+            if token.tok == Tok::Eof || token.start >= to {
+                break;
+            }
+            match token.tok {
+                Tok::Punct("{") => depth += 1,
+                Tok::Punct("}") => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        depth
+    }
+
     /// Skip to just after the next `;`, or to a `}` / statement keyword that
     /// starts a line. Always makes progress.
     fn resync(&mut self, stmt_start: usize) {
+        // How many of the broken statement's own `{` are still open.
+        let mut depth = self.open_braces(stmt_start, self.tok.start);
         let mut consumed = 0usize;
         loop {
             if self.is_eof() {
                 return;
             }
-            if consumed > 0 {
+            if self.is("}") && depth > 0 {
+                depth -= 1;
+                self.advance_lenient(stmt_start);
+                consumed += 1;
+                if depth == 0 {
+                    return;
+                }
+                continue;
+            }
+            if self.is("{") {
+                depth += 1;
+            }
+            if consumed > 0 && depth == 0 {
                 if self.is("}") {
                     return;
                 }
@@ -803,7 +1067,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            if self.is(";") {
+            if self.is(";") && depth == 0 {
                 self.advance_lenient(stmt_start);
                 return;
             }
@@ -818,6 +1082,32 @@ impl<'a> Parser<'a> {
             }
         }
     }
+}
+
+fn is_type_keyword(w: &str) -> bool {
+    matches!(
+        w,
+        "any"
+            | "mixed"
+            | "empty"
+            | "bool"
+            | "boolean"
+            | "number"
+            | "bigint"
+            | "string"
+            | "void"
+            | "symbol"
+            | "unknown"
+            | "never"
+            | "undefined"
+            | "null"
+            | "true"
+            | "false"
+            | "typeof"
+            | "const"
+            | "is"
+            | "extends"
+    )
 }
 
 /// Words Flow's lexer turns into keyword tokens (reported as ``token `x` ``, not `identifier`).

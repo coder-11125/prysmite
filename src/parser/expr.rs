@@ -159,12 +159,10 @@ impl<'a> Parser<'a> {
     fn parse_yield(&mut self) -> PResult<Node> {
         let start = self.tok.start;
         if self.in_arrow_params {
-            return self
-                .early("Yield expression not allowed in formal parameter", start)
-                .and_then(|_| self.unexpected());
+            self.early("Yield expression not allowed in formal parameter", start)?;
         }
         if self.in_match_expr {
-            return self.error("`yield` is not yet supported in `match` expressions", start);
+            self.complain("`yield` is not yet supported in `match` expressions", start)?;
         }
         self.next()?;
         let mut delegate = false;
@@ -194,7 +192,7 @@ impl<'a> Parser<'a> {
         if matches!(self.tok.tok, Tok::Punct("(") | Tok::Punct("<")) {
             let snap = self.snapshot();
             self.no_ret_type = false;
-            match self.try_parse_arrow() {
+            match self.speculate(Self::try_parse_arrow) {
                 Ok(Some(arrow)) => consequent = Some(arrow),
                 _ => self.restore(snap),
             }
@@ -259,6 +257,9 @@ impl<'a> Parser<'a> {
         let start = self.tok.start;
         let mut left = self.parse_unary()?;
         loop {
+            if !self.opts.types && (self.is_kw("as") || self.is_kw("satisfies")) && !self.tok.nl_before {
+                self.untyped_complaint("Type operators are not allowed in untyped mode", self.tok.start)?;
+            }
             // Flow `expr as T` / `expr as const` bind like relational operators.
             if self.opts.types && self.is_kw("satisfies") && !self.tok.nl_before && min_prec < 8 {
                 self.next()?;
@@ -293,6 +294,7 @@ impl<'a> Parser<'a> {
             if prec <= min_prec {
                 break;
             }
+            let op_start = self.tok.start;
             self.consume_op(len)?;
             if op == "**"
                 && matches!(left.kind, Kind::UnaryExpression { .. } | Kind::AwaitExpression { .. })
@@ -303,8 +305,13 @@ impl<'a> Parser<'a> {
             let right = if op == "**" { self.parse_binary(prec - 1)? } else { self.parse_binary(prec)? };
             let logical = matches!(op.as_str(), "&&" | "||" | "??");
             if logical {
-                self.check_nullish_mixing(&op, &left)?;
-                self.check_nullish_mixing(&op, &right)?;
+                self.check_nullish_mixing(&op, &left, (&op, op_start))?;
+                if let Kind::LogicalExpression { operator, left: first, .. } = &right.kind {
+                    // The right operand's own operator follows its left side.
+                    let from = first.end.min(right.end);
+                    let at = self.src[from..right.end].find(operator.as_str()).map_or(right.start, |i| from + i);
+                    self.check_nullish_mixing(&op, &right, (operator, at))?;
+                }
             }
             let (l, r) = (Box::new(left), Box::new(right));
             left = self.node(
@@ -321,13 +328,19 @@ impl<'a> Parser<'a> {
 
     // ──────────────────────────── unary ─────────────────────────────
 
-    /// `a ?? b` may not mix with unparenthesized `||` / `&&` (and vice versa).
-    fn check_nullish_mixing(&self, op: &str, child: &Node) -> PResult<()> {
+    /// `a ?? b` may not mix with unparenthesized `||` / `&&` (and vice versa). `second` is the
+    /// later of the two operators in the source.
+    fn check_nullish_mixing(&self, op: &str, child: &Node, second: (&str, usize)) -> PResult<()> {
         if let Kind::LogicalExpression { operator, .. } = &child.kind {
             let mixed = (op == "??") != (operator == "??");
             if mixed && !self.parenthesized.contains(&(child.start, child.end)) {
-                return self
-                    .early("Parentheses are required to combine `??` with `||` or `&&` expressions", child.start);
+                let (token, at) = second;
+                return self.early(
+                    format!(
+                        "Unexpected token `{token}`. Parentheses are required to combine `??` with `&&` or `||` expressions."
+                    ),
+                    at,
+                );
             }
         }
         Ok(())
@@ -364,7 +377,7 @@ impl<'a> Parser<'a> {
                 self.next()?;
                 let argument = self.parse_unary()?;
                 if s == "delete" && is_private_member(&argument) {
-                    self.early("Private fields may not be deleted.", argument.start)?;
+                    self.early("Private fields may not be deleted.", start)?;
                 }
                 if s == "delete" && self.strict && matches!(argument.kind, Kind::Identifier { .. }) {
                     self.early("Delete of an unqualified identifier in strict mode.", argument.start)?;
@@ -375,10 +388,11 @@ impl<'a> Parser<'a> {
             }
             Tok::Ident(s) if s == "await" && self.in_async => {
                 if self.in_match_expr {
-                    return self.error("`await` is not yet supported in `match` expressions", start);
+                    self.complain("`await` is not yet supported in `match` expressions", start)?;
                 }
                 if self.in_arrow_params {
-                    self.early("`await` is not allowed in formal parameters", start)?;
+                    let what = if self.in_async { "async function" } else { "formal" };
+                    self.early(format!("`await` is not allowed in {what} parameters."), start)?;
                 }
                 self.next()?;
                 let argument = self.parse_unary()?;
@@ -432,12 +446,12 @@ impl<'a> Parser<'a> {
         let base = if self.is_kw("new") { self.parse_new()? } else { self.parse_primary()? };
         let callee = self.parse_subscripts(base, cstart, true)?;
         if self.is("?.") {
-            return self.error("An optional chain may not be used in a `new` expression.", self.tok.start);
+            self.complain("An optional chain may not be used in a `new` expression.", self.tok.start)?;
         }
         let mut type_arguments = None;
         if self.is("<") || self.is("<<") {
             let snap = self.snapshot();
-            match self.parse_type_args() {
+            match self.speculate(Self::parse_type_args) {
                 Ok(t) => type_arguments = Some(Box::new(t)),
                 _ => self.restore(snap),
             }
@@ -453,6 +467,10 @@ impl<'a> Parser<'a> {
         self.no_ret_type = false;
         let mut args = Vec::new();
         while !self.is(")") {
+            if self.is_eof() {
+                self.ran_out(")")?;
+                break;
+            }
             if self.is("...") {
                 let s = self.tok.start;
                 self.next()?;
@@ -478,7 +496,7 @@ impl<'a> Parser<'a> {
                 self.next()?;
                 let property = self.parse_member_property()?;
                 if matches!(base.kind, Kind::Super) && matches!(property.kind, Kind::PrivateIdentifier { .. }) {
-                    self.early("You may not access a private field through the `super` keyword.", property.start)?;
+                    self.early("You may not access a private field through the `super` keyword.", base.start)?;
                 }
                 base = self.member(start, base, property, false, false);
             } else if self.is("?.") {
@@ -491,7 +509,7 @@ impl<'a> Parser<'a> {
                     // aren't followed by `(`, leaves `<` to the binary-operator loop
                     // (so `o.m?.<T>e` is `o.m < T > e`, with no optional chain).
                     let snap = self.snapshot();
-                    match self.parse_type_args() {
+                    match self.speculate(Self::parse_type_args) {
                         Ok(targs) if self.is("(") => {
                             in_chain = true;
                             let arguments = self.parse_args()?;
@@ -523,6 +541,9 @@ impl<'a> Parser<'a> {
                             break;
                         }
                     }
+                }
+                if self.is("`") {
+                    self.complain("Template literals may not be used in an optional chain.", self.tok.start)?;
                 }
                 in_chain = true;
                 if self.is("(") || self.is("<") {
@@ -556,7 +577,7 @@ impl<'a> Parser<'a> {
             } else if (self.is("<") || self.is("<<")) && !no_call {
                 // `f<T>(x)`: explicit type arguments. Backtrack if it isn't one.
                 let snap = self.snapshot();
-                match self.parse_type_args() {
+                match self.speculate(Self::parse_type_args) {
                     Ok(targs) if self.is("`") => {
                         if in_chain {
                             // Flow ends the chain here: the chain is the tag.
@@ -591,13 +612,20 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-            } else if self.opts.types && self.is("!") && !self.tok.nl_before {
+            } else if (self.opts.types
+                || (!self.opts.types && self.is("!") && !self.tok.nl_before && {
+                    self.untyped_complaint("Type operators are not allowed in untyped mode", self.tok.start)?;
+                    true
+                }))
+                && self.is("!")
+                && !self.tok.nl_before
+            {
                 // Flow's non-null assertion `a!`.
                 self.next()?;
                 base = self.node(start, Kind::NonNullExpression { expression: Box::new(base) });
             } else if self.is("`") {
                 if in_chain {
-                    return self.error("Template literals may not be used in an optional chain.", self.tok.start);
+                    self.complain("Template literals may not be used in an optional chain.", self.tok.start)?;
                 }
                 let quasi = self.parse_template()?;
                 base = self.node(
@@ -680,13 +708,21 @@ impl<'a> Parser<'a> {
         match self.tok.tok.clone() {
             Tok::Num(raw) => {
                 if self.strict && raw.len() > 1 && raw.starts_with('0') && raw.bytes().all(|b| b.is_ascii_digit()) {
-                    self.early("Octal literals are not allowed in strict mode", start)?;
+                    let message = if raw.contains(['8', '9']) {
+                        "Number literals with leading zeros are not allowed in strict mode."
+                    } else {
+                        "Octal literals are not allowed in strict mode."
+                    };
+                    self.early(message, start)?;
                 }
                 self.next()?;
                 let text = self.src[start..self.prev_end].to_string();
                 Ok(self.node(start, Kind::num_lit(number_value(&raw), text)))
             }
             Tok::BigInt(digits) => {
+                if is_legacy_octal(&digits) {
+                    return self.error("Unexpected token ILLEGAL", start);
+                }
                 self.next()?;
                 let raw = self.src[start..self.prev_end].to_string();
                 Ok(self.node(start, Kind::bigint_lit(&digits, raw)))
@@ -809,9 +845,31 @@ impl<'a> Parser<'a> {
                         self.unexpected()
                     }
                 }
+                word if is_reserved(word) && word != "enum" => self.unexpected(),
                 _ => self.parse_ident(),
             },
-            _ => self.unexpected(),
+            Tok::Punct("=>") if self.tok.nl_before => self.error("Illegal newline before arrow", start),
+            Tok::Punct("#") => {
+                let error = self.expected_name();
+                self.placeholder_name(error)
+            }
+            Tok::Private(_) => {
+                // Flow takes the `#` alone; the name after it starts the next statement.
+                let Err(error) = self.unexpected_expecting::<()>("an identifier") else { unreachable!() };
+                self.tolerate(error)?;
+                self.reposition(start + 1)?;
+                Ok(Node::new(
+                    Kind::Identifier { name: String::new(), type_annotation: None, optional: false },
+                    start,
+                    start + 1,
+                ))
+            }
+            _ => {
+                // Flow reports the token and puts `null` where the expression should be.
+                let Err(error) = self.unexpected::<()>() else { unreachable!() };
+                self.tolerate(error)?;
+                Ok(Node::new(Kind::lit(Value::Null, "null".into()), start, start))
+            }
         }
     }
 
@@ -823,6 +881,11 @@ impl<'a> Parser<'a> {
         self.no_in = false;
         self.no_ret_type = false;
         self.no_anon_fn_type = false;
+        if self.is(")") {
+            self.next()?;
+            self.expect("=>")?;
+            return self.unexpected();
+        }
         let expr = self.parse_expression()?;
         let result = if self.is(":") {
             let ann = self.parse_type_annotation()?;
@@ -855,6 +918,10 @@ impl<'a> Parser<'a> {
         let mut elements = Vec::new();
         let mut trailing_comma = false;
         while !self.is("]") {
+            if self.is_eof() {
+                self.ran_out("]")?;
+                break;
+            }
             if self.is(",") {
                 self.next()?;
                 elements.push(None);
@@ -890,9 +957,16 @@ impl<'a> Parser<'a> {
         self.no_ret_type = false;
         let mut properties = Vec::new();
         while !self.is("}") {
+            if self.is_eof() {
+                self.ran_out("}")?;
+                break;
+            }
             properties.push(self.parse_object_member()?);
+            if self.is("{") {
+                return self.unexpected_expecting("an identifier");
+            }
             if !self.is("}") {
-                self.expect(",")?;
+                self.list_comma("}")?;
             }
         }
         self.next()?;
@@ -948,7 +1022,7 @@ impl<'a> Parser<'a> {
         }
         if self.is("(") || self.is("<") {
             if kind != "init" && self.is("<") {
-                return self.unexpected();
+                return self.unexpected_expecting("the token `(`");
             }
             let kstart = self.tok.start;
             let saved_super_ok = std::mem::replace(&mut self.super_ok, true);
@@ -1000,8 +1074,11 @@ impl<'a> Parser<'a> {
             ));
         }
         // Shorthand `{ a }` or `{ a = 1 }` (the latter only valid as a pattern).
-        if computed || !matches!(key.kind, Kind::Identifier { .. }) {
-            return self.unexpected();
+        if computed {
+            self.complain("Computed properties must have a value.", key.start)?;
+        }
+        if !matches!(key.kind, Kind::Identifier { .. }) {
+            return self.unexpected_expecting("the token `:`");
         }
         if let Kind::Identifier { name, .. } = &key.kind {
             if is_reserved(name) {
@@ -1065,7 +1142,7 @@ impl<'a> Parser<'a> {
                 self.no_ret_type = s_ret;
                 Ok((e, true))
             }
-            _ => self.unexpected(),
+            _ => self.expected_name(),
         }
     }
 
@@ -1090,6 +1167,9 @@ impl<'a> Parser<'a> {
             self.no_ret_type = false;
             self.no_anon_fn_type = false;
             expressions.push(self.parse_expression()?);
+            if self.is_eof() {
+                return self.unexpected_expecting("a template literal part");
+            }
             if !self.is("}") {
                 return self.unexpected();
             }
@@ -1133,12 +1213,10 @@ impl<'a> Parser<'a> {
                             let snap = self.snapshot();
                             self.next()?; // async
                             let saved_async = std::mem::replace(&mut self.in_async, true);
-                            let head = self.parse_arrow_head();
+                            let head = self.try_arrow_head();
                             self.in_async = saved_async;
                             match head {
-                                Ok((tp, params, ret, pred)) => {
-                                    return self.finish_arrow(start, true, tp, params, ret, pred).map(Some)
-                                }
+                                Ok(h) => return self.finish_arrow_head(start, true, h).map(Some),
                                 Err(_) => self.restore(snap),
                             }
                         }
@@ -1149,8 +1227,8 @@ impl<'a> Parser<'a> {
             }
             Tok::Punct("(") | Tok::Punct("<") => {
                 let snap = self.snapshot();
-                match self.parse_arrow_head() {
-                    Ok((tp, params, ret, pred)) => self.finish_arrow(start, false, tp, params, ret, pred).map(Some),
+                match self.try_arrow_head() {
+                    Ok(h) => self.finish_arrow_head(start, false, h).map(Some),
                     Err(_) => {
                         self.restore(snap);
                         Ok(None)
@@ -1159,6 +1237,22 @@ impl<'a> Parser<'a> {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Try to read an arrow function's head. A broken rule inside it mustn't make the attempt
+    /// look like something other than an arrow, so early errors wait until the `=>` is seen. The
+    /// first of them is returned to be raised then.
+    fn try_arrow_head(&mut self) -> PResult<ArrowHead> {
+        let before = self.errors.borrow().len();
+        self.deferring += 1;
+        let head = self.speculate(Self::parse_arrow_head);
+        self.deferring -= 1;
+        let (tp, params, ret, predicate) = head?;
+        let mut error = None;
+        if !self.recover && self.deferring == 0 {
+            error = self.errors.get_mut().split_off(before).into_iter().next();
+        }
+        Ok(ArrowHead { tp, params, ret, predicate, error })
     }
 
     /// `[<T>] ( params ) [: Ret]` followed by `=>` (left unconsumed).
@@ -1175,7 +1269,7 @@ impl<'a> Parser<'a> {
         if params.iter().any(|p| matches!(&p.kind, Kind::Identifier { name, .. } if name == "this")) {
             self.early(
                 "Arrow functions cannot have a `this` parameter; arrow functions automatically bind `this` when declared.",
-                start_of_head,
+                params.iter().find(|p| matches!(&p.kind, Kind::Identifier { name, .. } if name == "this")).map_or(start_of_head, |p| p.start),
             )?;
         }
         let mut ret = None;
@@ -1201,6 +1295,13 @@ impl<'a> Parser<'a> {
             return self.unexpected();
         }
         Ok((tp, params, ret, predicate))
+    }
+
+    fn finish_arrow_head(&mut self, start: usize, is_async: bool, h: ArrowHead) -> PResult<Node> {
+        if let Some(error) = h.error {
+            return Err(error);
+        }
+        self.finish_arrow(start, is_async, h.tp, h.params, h.ret, h.predicate)
     }
 
     fn finish_arrow(
@@ -1242,8 +1343,18 @@ impl<'a> Parser<'a> {
         self.check_not_eval_or_arguments(&n)?;
         match n.kind {
             Kind::Identifier { .. } | Kind::MemberExpression { .. } | Kind::NonNullExpression { .. } => Ok(n),
-            _ => Err(ParseError::new("Invalid left-hand side in assignment", n.start)),
+            _ => self.keep_bad_target(n),
         }
+    }
+
+    /// When recovering, report a target that can't be assigned to and keep it as written.
+    fn keep_bad_target(&self, n: Node) -> PResult<Node> {
+        let error = ParseError::new("Invalid left-hand side in assignment", n.start);
+        if !self.recover || self.speculating > 0 {
+            return Err(error);
+        }
+        self.errors.borrow_mut().push(error);
+        Ok(n)
     }
 
     fn check_not_eval_or_arguments(&self, n: &Node) -> PResult<()> {
@@ -1289,7 +1400,7 @@ impl<'a> Parser<'a> {
             Kind::AssignmentExpression { operator, left, right } if operator == "=" => {
                 Kind::AssignmentPattern { left, right }
             }
-            _ => return Err(ParseError::new("Invalid assignment target", start)),
+            kind => return self.keep_bad_target(Node::new(kind, start, end)),
         };
         Ok(Node::new(kind, start, end))
     }
@@ -1305,7 +1416,10 @@ impl<'a> Parser<'a> {
     fn to_pattern_prop(&self, n: Node) -> PResult<Node> {
         match n.kind {
             Kind::Property { key, value, kind, method, shorthand, computed } => {
-                if method || kind != "init" {
+                if method {
+                    return Err(ParseError::new("Object pattern can't contain methods", value.start));
+                }
+                if kind != "init" {
                     return Err(ParseError::new("Invalid destructuring target", n.start));
                 }
                 let value = self.to_pattern(*value)?;
@@ -1321,6 +1435,14 @@ impl<'a> Parser<'a> {
     }
 }
 
+struct ArrowHead {
+    tp: Opt,
+    params: Vec<Node>,
+    ret: Opt,
+    predicate: Opt,
+    error: Option<ParseError>,
+}
+
 /// `a.#x` (possibly inside an optional chain).
 fn is_private_member(n: &Node) -> bool {
     match &n.kind {
@@ -1328,4 +1450,9 @@ fn is_private_member(n: &Node) -> bool {
         Kind::ChainExpression { expression } => is_private_member(expression),
         _ => false,
     }
+}
+
+/// `017n`: a bigint written like a legacy octal number.
+pub(super) fn is_legacy_octal(digits: &str) -> bool {
+    digits.len() > 1 && digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
 }

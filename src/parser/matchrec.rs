@@ -12,12 +12,17 @@ impl<'a> Parser<'a> {
     /// At `match`: parse `match (arg) { cases }` if that's what this is,
     /// otherwise leave the parser untouched and return `None`.
     pub(super) fn try_parse_match(&mut self, as_expression: bool) -> PResult<Option<Node>> {
+        if !self.opts.pattern_matching {
+            return Ok(None);
+        }
         if self.peek()?.tok != Tok::Punct("(") {
             return Ok(None);
         }
         let snap = self.snapshot();
         let start = self.tok.start;
         // Speculatively read `match ( expr ) {`; only a following `{` commits.
+        let mut bad_argument = None;
+        self.speculating += 1;
         let head = (|| -> PResult<Option<Node>> {
             self.next()?; // match
             let paren_start = self.tok.start;
@@ -26,6 +31,38 @@ impl<'a> Parser<'a> {
             self.no_in = false;
             self.no_ret_type = false;
             self.no_anon_fn_type = false;
+            // An empty or spread argument list is only an error once a `{` shows this is a `match`.
+            if self.is(")") || self.is("...") {
+                let (message, at) = if self.is(")") {
+                    ("`match` argument must not be empty", paren_start)
+                } else {
+                    ("`match` argument cannot contain spread elements", self.tok.start)
+                };
+                let mut depth = 0usize;
+                while !self.is_eof() && !(depth == 0 && self.is(")")) {
+                    depth = if self.is("(") {
+                        depth + 1
+                    } else if self.is(")") {
+                        depth - 1
+                    } else {
+                        depth
+                    };
+                    self.next()?;
+                }
+                self.expect(")")?;
+                if self.is("{") && !self.tok.nl_before {
+                    bad_argument = Some(ParseError::new(message, at));
+                    // Flow reports an empty head and carries on with an empty sequence.
+                    if message.contains("empty") {
+                        return Ok(Some(Node::new(
+                            Kind::SequenceExpression { expressions: Vec::new() },
+                            paren_start,
+                            self.prev_end,
+                        )));
+                    }
+                }
+                return Ok(None);
+            }
             let arg = self.parse_match_arguments();
             self.no_in = saved.0;
             self.no_ret_type = saved.1;
@@ -39,9 +76,18 @@ impl<'a> Parser<'a> {
             }
             Ok(if self.is("{") && !self.tok.nl_before { Some(arg) } else { None })
         })();
+        self.speculating -= 1;
         let argument = match head {
-            Ok(Some(a)) => a,
+            Ok(Some(a)) => {
+                if let Some(error) = bad_argument.take() {
+                    self.tolerate(error)?;
+                }
+                a
+            }
             _ => {
+                if let Some(error) = bad_argument {
+                    return Err(error);
+                }
                 self.restore(snap);
                 return Ok(None);
             }
@@ -53,7 +99,8 @@ impl<'a> Parser<'a> {
         while !self.is("}") {
             if self.is_eof() {
                 self.in_match_expr = saved_in_match;
-                return self.unexpected();
+                self.ran_out("}")?;
+                break;
             }
             match self.parse_match_case(as_expression) {
                 Ok(c) => cases.push(c),
@@ -64,7 +111,9 @@ impl<'a> Parser<'a> {
             }
         }
         self.in_match_expr = saved_in_match;
-        self.next()?;
+        if !self.is_eof() {
+            self.next()?;
+        }
         let argument = Box::new(argument);
         Ok(Some(self.node(
             start,
@@ -119,11 +168,17 @@ impl<'a> Parser<'a> {
         if as_expression {
             let body = Box::new(self.parse_assign()?);
             if !self.is("}") && !self.eat(";")? {
-                self.expect(",")?;
+                self.list_comma("}")?;
             }
             Ok(self.node(start, Kind::MatchExpressionCase { pattern, body, guard }))
         } else {
-            let body = Box::new(if self.is("{") { self.parse_block()? } else { self.parse_statement()? });
+            let saved_in_case = std::mem::replace(&mut self.in_match_case, true);
+            let braced = self.is("{");
+            self.single_expression = !braced;
+            let body = if braced { self.parse_block() } else { self.parse_statement() };
+            self.single_expression = false;
+            self.in_match_case = saved_in_case;
+            let body = Box::new(body?);
             self.eat(",")?;
             Ok(self.node(start, Kind::MatchStatementCase { pattern, body, guard }))
         }
@@ -310,7 +365,10 @@ impl<'a> Parser<'a> {
             if self.is("...") {
                 rest = Some(Box::new(self.parse_match_rest()?));
                 if !self.is("}") {
-                    return self.error("Rest pattern must be last", self.tok.start);
+                    return self.error(
+                        "In match object pattern, the rest must be the last element in the pattern",
+                        self.tok.start,
+                    );
                 }
                 break;
             }
@@ -377,7 +435,10 @@ impl<'a> Parser<'a> {
             if self.is("...") {
                 rest = Some(Box::new(self.parse_match_rest()?));
                 if !self.is("]") {
-                    return self.error("Rest pattern must be last", self.tok.start);
+                    return self.error(
+                        "In match array pattern, the rest must be the last element in the pattern",
+                        self.tok.start,
+                    );
                 }
                 break;
             }
@@ -410,12 +471,22 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        if self.is_kw("extends") {
+            return self.error(
+                "Records to not support `extends`: they do not allow hierarchies. Implementing an interface by using `implements` is supported.",
+                self.tok.start,
+            );
+        }
         // Flow's parser tolerates a stray `=` between the header and the body.
         self.eat("=")?;
         let bstart = self.tok.start;
         self.expect("{")?;
         let mut elements = Vec::new();
         while !self.is("}") {
+            if self.is_eof() {
+                self.ran_out("}")?;
+                break;
+            }
             elements.push(self.parse_record_element()?);
         }
         self.next()?;
@@ -447,10 +518,10 @@ impl<'a> Parser<'a> {
         }
         let (key, computed) = self.parse_prop_key()?;
         if computed {
-            return self.error("Computed properties are not supported in records.", key.start);
+            self.complain("Records do not support computed properties.", start)?;
         }
         if matches!(key.kind, Kind::PrivateIdentifier { .. }) {
-            return self.error("Records to not support private elements. Remove the `#`.", key.start);
+            self.complain("Records to not support private elements. Remove the `#`.", key.start)?;
         }
         let key_name = match &key.kind {
             Kind::Identifier { name, .. } => Some(name.as_str()),
@@ -460,16 +531,16 @@ impl<'a> Parser<'a> {
         let is_method = self.is("(") || self.is("<");
         if let Some(n) = key_name {
             if is_static && !is_method && (n == "prototype" || n == "constructor") {
-                return self.error(format!("Records may not have static properties named `{n}`."), key.start);
+                self.complain(format!("Records may not have static properties named `{n}`."), key.start)?;
             }
             if !is_static && !is_method && n == "constructor" {
-                return self.error("Records may not have properties named `constructor`.", key.start);
+                self.complain("Records may not have properties named `constructor`.", key.start)?;
             }
             if is_method && n == "constructor" {
-                return self.error("Records may not have methods named `constructor`.", key.start);
+                self.complain("Records may not have methods named `constructor`.", key.start)?;
             }
             if is_method && is_static && n == "prototype" {
-                return self.error("Records may not have static methods named `prototype`.", key.start);
+                self.complain("Records may not have static methods named `prototype`.", key.start)?;
             }
         }
         if self.is("(") || self.is("<") {
@@ -504,11 +575,11 @@ impl<'a> Parser<'a> {
             ));
         }
         if is_async || generator {
-            return self.unexpected();
+            return self.unexpected_expecting("the token `(`");
         }
         self.eat("?")?;
         if !self.is(":") {
-            return self.error("Record properties must have a type annotation.", self.tok.start);
+            return self.error("Record properties must have a type annotation.", key.start);
         }
         let type_annotation = Box::new(self.parse_type_annotation()?);
         let default_value = if self.eat("=")? { Some(Box::new(self.parse_assign()?)) } else { None };
@@ -526,7 +597,7 @@ impl<'a> Parser<'a> {
 
     /// `Name { a: 1, b, ...rest }` after a capitalized identifier / member chain.
     pub(super) fn maybe_record_expression(&mut self, base: Node, start: usize) -> PResult<Node> {
-        if self.no_record || !(self.is("{") || self.is("<")) || self.tok.nl_before {
+        if !self.opts.records || self.no_record || !(self.is("{") || self.is("<")) || self.tok.nl_before {
             return Ok(base);
         }
         // Flow's rule is "doesn't start with a lowercase letter" (so `$A`, `_A` and `A` all qualify).
@@ -545,7 +616,7 @@ impl<'a> Parser<'a> {
         let mut type_arguments = None;
         if self.is("<") {
             let snap = self.snapshot();
-            match self.parse_type_args() {
+            match self.speculate(Self::parse_type_args) {
                 Ok(t) if self.is("{") => type_arguments = Some(Box::new(t)),
                 _ => {
                     self.restore(snap);

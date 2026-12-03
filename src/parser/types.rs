@@ -173,8 +173,20 @@ impl<'a> Parser<'a> {
         }
         if matches!(&self.tok.tok, Tok::Ident(w) if matches!(w.as_str(), "keyof" | "readonly")) {
             // These are operators, never type names: an operand is required.
-            let pos = self.peek()?.start;
-            return self.error("Unexpected token, expected a type", pos);
+            let operator = self.src[self.tok.start..self.tok.end].to_string();
+            self.next()?;
+            let Err(error) = self.type_unexpected::<()>("a type") else { unreachable!() };
+            self.tolerate(error)?;
+            let at = self.tok.start;
+            let argument = Box::new(Node::new(Kind::AnyTypeAnnotation, at, at));
+            return Ok(self.node(
+                start,
+                if operator == "keyof" {
+                    Kind::KeyofTypeAnnotation { argument }
+                } else {
+                    Kind::TypeOperator { operator, type_annotation: argument }
+                },
+            ));
         }
         self.parse_postfix_type()
     }
@@ -267,6 +279,24 @@ impl<'a> Parser<'a> {
                 self.node(start, Kind::IndexedAccessType { object_type: Box::new(t), index_type: Box::new(idx) })
             };
         }
+        if self.is(".") || self.is("?.") {
+            let optional = self.is("?.");
+            let at = self.tok.start;
+            let before_dot = self.snapshot();
+            self.next()?;
+            if optional {
+                return self.error(
+                    "Invalid optional indexed access. Indexed access uses bracket notation. Use the format `T?.[K]`.",
+                    self.tok.start,
+                );
+            }
+            if self.is("[") {
+                return self.error("Invalid indexed access. Remove the period. Use the format `T[K]`.", at);
+            }
+            // Flow reports it and leaves the `.` where it is.
+            self.restore(before_dot);
+            self.tolerate(indexed_access_error(at))?;
+        }
         Ok(t)
     }
 
@@ -291,8 +321,19 @@ impl<'a> Parser<'a> {
         Ok(t)
     }
 
+    /// When recovering, `any` stands in for a missing type; the token stays for what follows.
+    fn missing_type(&mut self) -> PResult<Node> {
+        let Err(error) = self.unexpected_expecting::<()>("a type") else { unreachable!() };
+        self.tolerate(error)?;
+        let at = self.tok.start;
+        Ok(Node::new(Kind::AnyTypeAnnotation, at, at))
+    }
+
     fn parse_primary_type_inner(&mut self) -> PResult<Node> {
         let start = self.tok.start;
+        if self.is_kw("const") {
+            return self.type_unexpected("a type");
+        }
         match self.tok.tok.clone() {
             Tok::Punct("(") => self.parse_paren_or_fn_type(),
             Tok::Punct("{") => self.parse_object_type(false),
@@ -326,12 +367,15 @@ impl<'a> Parser<'a> {
                 }
                 if let Tok::BigInt(d) = self.tok.tok.clone() {
                     let num_start = self.tok.start;
+                    if super::expr::is_legacy_octal(&d) {
+                        self.early("Octal literals are not allowed in strict mode.", num_start)?;
+                    }
                     self.next()?;
                     let raw = format!("-{}", &self.src[num_start..self.prev_end]);
                     let bigint = format!("-{}", crate::ast::bigint_to_decimal(&d));
                     return Ok(self.node(start, Kind::BigIntLiteralTypeAnnotation { value: Value::Null, bigint, raw }));
                 }
-                self.unexpected_expecting("a type")
+                self.missing_type()
             }
             Tok::Str(s) => {
                 self.next()?;
@@ -350,6 +394,9 @@ impl<'a> Parser<'a> {
                 Ok(self.node(start, Kind::NumberLiteralTypeAnnotation { value: number_value(&r), raw }))
             }
             Tok::BigInt(d) => {
+                if super::expr::is_legacy_octal(&d) {
+                    self.early("Octal literals are not allowed in strict mode.", start)?;
+                }
                 self.next()?;
                 let raw = self.src[start..self.prev_end].to_string();
                 Ok(self.node(
@@ -402,7 +449,7 @@ impl<'a> Parser<'a> {
                     if self.is_kw("extends") {
                         let snap = self.snapshot();
                         self.next()?;
-                        let b = self.parse_union_type()?;
+                        let b = self.speculate(Self::parse_union_type)?;
                         if in_check && self.is("?") {
                             self.restore(snap);
                         } else {
@@ -463,7 +510,12 @@ impl<'a> Parser<'a> {
                         let f = self.parse_fn_type_rest(paren, tp, "=>")?;
                         return Ok(self.fn_type_to_hook(f));
                     }
-                    return self.parse_component_type_rest(start, tp);
+                    let component = self.parse_component_type_rest(start, tp)?;
+                    return Ok(component);
+                }
+                if name == "interface" && !matches!(self.peek()?.tok, Tok::Punct("{" | ".") | Tok::Ident(_)) {
+                    self.next()?;
+                    return self.type_unexpected("the token `{`");
                 }
                 if name == "interface" {
                     let nx = self.peek()?;
@@ -523,7 +575,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            _ => self.unexpected_expecting("a type"),
+            _ => self.missing_type(),
         }
     }
 
@@ -551,8 +603,17 @@ impl<'a> Parser<'a> {
             None => self.parse_ident_name()?,
         };
         while self.is(".") {
+            let dot = self.tok.start;
+            let before_dot = self.snapshot();
             self.next()?;
-            let prop = self.parse_ident_name()?;
+            if self.is("[") {
+                return self.error("Invalid indexed access. Remove the period. Use the format `T[K]`.", dot);
+            }
+            let Ok(prop) = self.speculate(Self::parse_ident_name) else {
+                self.restore(before_dot);
+                self.tolerate(indexed_access_error(dot))?;
+                break;
+            };
             id = self.node(start, Kind::QualifiedTypeIdentifier { qualification: Box::new(id), id: Box::new(prop) });
         }
         Ok(id)
@@ -564,16 +625,20 @@ impl<'a> Parser<'a> {
         let mut id = match self.try_parse_import_type()? {
             Some(n) => n,
             None => {
+                if !matches!(self.tok.tok, Tok::Ident(_)) {
+                    return self.error("`typeof` can only be used to get the type of variables.", start);
+                }
                 let id = self.parse_ident_name()?;
                 if matches!(&id.kind, Kind::Identifier { name, .. } if is_reserved(name) && name != "this") {
-                    return self.error("Unexpected reserved word", id.start);
+                    self.complain("Unexpected reserved word", id.start)?;
                 }
                 id
             }
         };
         while self.is(".") {
+            let dot = self.tok.start;
             self.next()?;
-            let prop = self.parse_ident_name()?;
+            let prop = self.speculate(Self::parse_ident_name).map_err(|_| indexed_access_error(dot))?;
             id = self.node(start, Kind::QualifiedTypeofIdentifier { qualification: Box::new(id), id: Box::new(prop) });
         }
         Ok(id)
@@ -599,6 +664,9 @@ impl<'a> Parser<'a> {
                     inexact = true;
                 } else if self.ident_then_colon()? {
                     let label = self.parse_ident_name()?;
+                    if self.is("?") {
+                        return self.error("Tuple spread elements cannot be optional.", self.tok.start);
+                    }
                     self.expect(":")?;
                     let t = self.parse_type()?;
                     types.push(self.node(
@@ -637,21 +705,21 @@ impl<'a> Parser<'a> {
                         },
                     ));
                 } else {
-                    if let Some(v) = &variance {
-                        return self.error(
+                    if variance.is_some() {
+                        self.complain(
                             "Tuple variance annotations can only be used with labeled tuple elements, e.g. `[+foo: number]`",
-                            v.start,
-                        );
+                            self.tok.start,
+                        )?;
                     }
                     let t = self.parse_type()?;
                     if self.is("?") && matches!(self.peek()?.tok, Tok::Punct(",") | Tok::Punct("]")) {
                         if t.start == estart
                             && matches!(&t.kind, Kind::TypeOperator { operator, .. } if operator == "readonly")
                         {
-                            return self.error(
+                            self.complain(
                                 "Optional readonly tuple elements must be parenthesized, e.g. `[(readonly T[])?]`.",
-                                t.start,
-                            );
+                                self.tok.start,
+                            )?;
                         }
                         self.next()?;
                         types.push(
@@ -662,8 +730,10 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            if !self.is("]") {
-                self.expect(",")?;
+            // A `?` after an unlabeled element that isn't its last token.
+            self.eat("?")?;
+            if !self.is("]") && !self.eat(",")? {
+                self.type_expect(",")?;
             }
         }
         self.next()?;
@@ -704,23 +774,20 @@ impl<'a> Parser<'a> {
             let name = self.parse_ident_name()?;
             if let Kind::Identifier { name: n, .. } = &name.kind {
                 // Flow refuses only the words that start a type of their own here.
+                if n == "static" {
+                    self.early("Use of reserved word in strict mode", name.start)?;
+                }
+                if matches!(n.as_str(), "true" | "false") {
+                    // A literal type; what follows it is the mistake.
+                    return self.type_unexpected("the token `)`");
+                }
                 if !(self.colon_sig && n == "new")
                     && matches!(
                         n.as_str(),
-                        "void"
-                            | "true"
-                            | "false"
-                            | "static"
-                            | "typeof"
-                            | "new"
-                            | "function"
-                            | "interface"
-                            | "const"
-                            | "extends"
-                            | "import"
+                        "void" | "typeof" | "new" | "function" | "interface" | "const" | "extends" | "import"
                     )
                 {
-                    return self.error("Unexpected reserved word", name.start);
+                    self.complain("Unexpected reserved word", name.start)?;
                 }
             }
             let optional = self.eat("?")?;
@@ -760,7 +827,7 @@ impl<'a> Parser<'a> {
                 let mut pattern = None;
                 if self.is("[") {
                     let snap = self.snapshot();
-                    match self.parse_binding_target() {
+                    match self.speculate(Self::parse_binding_target) {
                         Ok(mut pat) if self.is(":") => {
                             let ann = self.parse_type_annotation()?;
                             super::stmt::attach_annotation(&mut pat, ann);
@@ -785,7 +852,8 @@ impl<'a> Parser<'a> {
                         self.early("The `this` parameter must be the first function parameter.", p.start)?;
                     }
                     if matches!(&p.kind, Kind::FunctionTypeParam { optional: true, .. }) {
-                        self.early("The `this` parameter cannot be optional.", p.start)?;
+                        let question = self.src[p.start..p.end].find('?').map_or(p.start, |i| p.start + i);
+                        self.early("The `this` parameter cannot be optional.", question)?;
                     }
                     // Flow stores `this: T` as a nameless param in the `this` slot.
                     let p = match p.kind {
@@ -799,8 +867,8 @@ impl<'a> Parser<'a> {
                     params.push(p);
                 }
             }
-            if !self.is(")") {
-                self.expect(",")?;
+            if !self.is(")") && !self.eat(",")? {
+                self.type_expect(",")?;
             }
         }
         self.expect(")")?;
@@ -961,6 +1029,7 @@ impl<'a> Parser<'a> {
         }
         let in_interface = std::mem::take(&mut self.interface_body);
         let mut seen_inexact = false;
+        let mut inexact_at = start;
         loop {
             if exact {
                 if self.is("|") && self.src.as_bytes().get(self.tok.end) == Some(&b'}') {
@@ -973,10 +1042,10 @@ impl<'a> Parser<'a> {
                 break;
             }
             if self.is_eof() {
-                return self.unexpected();
+                return self.type_unexpected(if exact { "the token `|}`" } else { "the token `}`" });
             }
             if seen_inexact {
-                return self.error("Explicit inexact syntax must come at the end of an object type", self.tok.start);
+                self.complain("Explicit inexact syntax must come at the end of an object type", inexact_at)?;
             }
             let mstart = self.tok.start;
             let mut ts_acc: Option<String> = None;
@@ -998,17 +1067,20 @@ impl<'a> Parser<'a> {
                     || (self.is("|") && self.src.as_bytes().get(self.tok.end) == Some(&b'}'))
                 {
                     if class_like || in_interface {
-                        return self.error("Explicit inexact syntax can only appear inside an object type", dots);
+                        self.complain("Explicit inexact syntax can only appear inside an object type", dots)?;
                     }
                     if exact {
-                        return self
-                            .error("Explicit inexact syntax cannot appear inside an explicit exact object type", dots);
+                        self.complain(
+                            "Explicit inexact syntax cannot appear inside an explicit exact object type",
+                            dots,
+                        )?;
                     }
                     inexact = true;
                     seen_inexact = true;
+                    inexact_at = dots;
                 } else {
                     if class_like || in_interface {
-                        return self.error("Spreading a type is only allowed inside an object type", dots);
+                        self.complain("Spreading a type is only allowed inside an object type", dots)?;
                     }
                     let arg = self.parse_type()?;
                     properties.push(self.node(mstart, Kind::ObjectTypeSpreadProperty { argument: Box::new(arg) }));
@@ -1063,7 +1135,13 @@ impl<'a> Parser<'a> {
                     self.next()?;
                 }
                 if is_static && proto {
-                    return self.error("Unexpected proto modifier", self.tok.start);
+                    if matches!(self.tok.tok, Tok::Ident(_)) {
+                        return self.type_unexpected("the token `,`");
+                    }
+                    self.complain("Unexpected proto modifier", self.tok.start)?;
+                }
+                if is_static && matches!(self.tok.tok, Tok::Private(_)) {
+                    return self.error("Unexpected static modifier", self.tok.start);
                 }
                 let (variance, variance_op) = self.parse_member_variance()?;
 
@@ -1072,7 +1150,7 @@ impl<'a> Parser<'a> {
                     if self.is("[") {
                         // Internal slot: [[name]]: T  or  [[name]](): T
                         if let Some(v) = &variance {
-                            return self.error("Unexpected variance sigil", v.start);
+                            self.complain("Unexpected variance sigil", v.start)?;
                         }
                         self.next()?;
                         let id = self.parse_ident_name()?;
@@ -1205,16 +1283,25 @@ impl<'a> Parser<'a> {
                             if id.is_none() && method_follows {
                                 // Re-parse the bracketed key as an expression.
                                 self.restore(after_bracket);
-                                let mut key_node = self.parse_assign()?;
+                                let bad_key = |pos| {
+                                    ParseError::new(
+                                        "Unexpected computed key, expected a literal or a possibly-qualified reference",
+                                        pos,
+                                    )
+                                };
+                                let mut key_node = self.speculate(Self::parse_assign).map_err(|_| bad_key(mstart))?;
                                 // Flow quirk: a negated literal key's literal range includes the `-`.
                                 if let Kind::UnaryExpression { argument, .. } = &mut key_node.kind {
                                     if matches!(argument.kind, Kind::Literal { .. }) {
                                         argument.start = key_node.start;
                                     }
                                 }
-                                self.expect("]")?;
+                                if !self.is("]") {
+                                    return Err(bad_key(mstart));
+                                }
+                                self.next()?;
                                 if let Some(v) = &variance {
-                                    return self.error("Unexpected variance sigil", v.start);
+                                    self.complain("Unexpected variance sigil", v.start)?;
                                 }
                                 let computed_optional = self.eat("?")?;
                                 let vstart = mstart;
@@ -1241,7 +1328,7 @@ impl<'a> Parser<'a> {
                                 ));
                             } else {
                                 if proto {
-                                    return self.error("Unexpected proto modifier", mstart);
+                                    self.complain("Unexpected proto modifier", mstart)?;
                                 }
                                 if self.opts.oxc_type_rules && id.is_none() {
                                     self.early(
@@ -1269,10 +1356,10 @@ impl<'a> Parser<'a> {
                 } else if self.is("(") || self.is("<") {
                     // Call property: (x: T): U
                     if let Some(v) = &variance {
-                        return self.error("Unexpected variance sigil", v.start);
+                        self.complain("Unexpected variance sigil", v.start)?;
                     }
                     if proto {
-                        return self.error("Unexpected proto modifier", mstart);
+                        self.complain("Unexpected proto modifier", mstart)?;
                     }
                     let vstart = self.tok.start;
                     let tp = if self.is("<") { Some(Box::new(self.parse_type_params()?)) } else { None };
@@ -1301,15 +1388,24 @@ impl<'a> Parser<'a> {
                     }
                     if self.is("(") || self.is("<") {
                         if let Some(v) = &variance {
-                            return self.error("Unexpected variance sigil", v.start);
+                            self.complain("Unexpected variance sigil", v.start)?;
                         }
                         if proto {
-                            return self.error("Unexpected proto modifier", mstart);
+                            self.complain("Unexpected proto modifier", mstart)?;
                         }
                         let vstart = mstart;
                         let tp = if self.is("<") { Some(Box::new(self.parse_type_params()?)) } else { None };
                         let value = self.parse_fn_type_rest(vstart, tp, ":")?;
                         if let Kind::FunctionTypeAnnotation { params, rest, this_param, .. } = &value.kind {
+                            if kind != "init" && this_param.is_some() {
+                                self.early(
+                                    format!(
+                                        "A {} cannot have a `this` parameter.",
+                                        if kind == "get" { "getter" } else { "setter" }
+                                    ),
+                                    key.start,
+                                )?;
+                            }
                             if kind == "get" && (!params.is_empty() || rest.is_some()) {
                                 self.early("Getter should have zero parameters", key.start)?;
                             }
@@ -1322,15 +1418,6 @@ impl<'a> Parser<'a> {
                                         self.early("A setter cannot have an optional parameter.", p.start)?;
                                     }
                                 }
-                            }
-                            if kind != "init" && this_param.is_some() {
-                                self.early(
-                                    format!(
-                                        "A {} cannot have a `this` parameter.",
-                                        if kind == "get" { "getter" } else { "setter" }
-                                    ),
-                                    mstart,
-                                )?;
                             }
                         }
                         properties.push(self.node(
@@ -1382,8 +1469,11 @@ impl<'a> Parser<'a> {
                             if class_like && self.eat("=")? { Some(Box::new(self.parse_assign()?)) } else { None };
                         if class_like && value.is_none() && init.is_none() {
                             if let Kind::Identifier { name, .. } = &key.kind {
+                                if name == "static" && matches!(self.tok.tok, Tok::Private(_)) {
+                                    return self.error("Unexpected static modifier", self.tok.start);
+                                }
                                 if name == "static" || name == "proto" {
-                                    return self.unexpected();
+                                    return self.expected_name();
                                 }
                             }
                         }
@@ -1423,7 +1513,13 @@ impl<'a> Parser<'a> {
                 let closing = if exact { self.is("|") } else { self.is("}") };
                 // oxc rules: a line break is an implicit semicolon.
                 if !closing && !(self.opts.oxc_type_rules && (self.tok.nl_before || self.is_eof())) {
-                    return self.unexpected();
+                    let after_static = class_like && self.src[..self.tok.start].trim_end().ends_with("static");
+                    if after_static && matches!(self.tok.tok, Tok::Private(_)) {
+                        return self.error("Unexpected static modifier", self.tok.start);
+                    }
+                    // Flow reports the missing separator and reads on from the same token.
+                    let Err(error) = self.type_unexpected::<()>("the token `,`") else { unreachable!() };
+                    self.tolerate(error)?;
                 }
             }
         }
@@ -1443,6 +1539,7 @@ impl<'a> Parser<'a> {
     fn parse_type_key(&mut self) -> PResult<Node> {
         let start = self.tok.start;
         match self.tok.tok.clone() {
+            Tok::Private(_) => self.error("Private fields can only be referenced from within a class.", start),
             Tok::Str(s) => {
                 self.next()?;
                 let raw = self.src[start..self.prev_end].to_string();
@@ -1473,7 +1570,7 @@ impl<'a> Parser<'a> {
                     Kind::Identifier { name: format!("@@{}", name), type_annotation: None, optional: false },
                 ))
             }
-            _ => self.unexpected(),
+            _ => self.expected_name(),
         }
     }
 
@@ -1509,7 +1606,7 @@ impl<'a> Parser<'a> {
                 if variance.is_none()
                     && !is_const
                     && self.is_kw("const")
-                    && matches!(self.peek()?.tok, Tok::Ident(_) | Tok::Punct("+") | Tok::Punct("-"))
+                    && matches!(self.peek()?.tok, Tok::Ident(_) | Tok::Punct("+" | "-" | ">"))
                 {
                     is_const = true;
                     self.next()?;
@@ -1529,6 +1626,16 @@ impl<'a> Parser<'a> {
                     self.next()?;
                     n
                 }
+                Tok::Punct("(") => return self.type_unexpected("the token `>`"),
+                Tok::Ident(n) if n == "const" && variance.is_some() => {
+                    // `+const X` names a reserved type; `in const X` is missing a comma.
+                    if matches!(&variance, Some(v) if &self.src[v.start..v.end] == "+" || &self.src[v.start..v.end] == "-")
+                    {
+                        return self.error("Unexpected reserved type", self.tok.start);
+                    }
+                    return self.type_unexpected("the token `,`");
+                }
+                _ if is_const => return self.expected_name(),
                 _ => return self.unexpected(),
             };
             if is_reserved_type(&name)
@@ -1558,12 +1665,19 @@ impl<'a> Parser<'a> {
             params.push(
                 self.node(pstart, Kind::TypeParameter { name, is_const, bound, variance, default, uses_extends_bound }),
             );
-            if !self.is(">") {
-                self.expect(",")?;
+            if !self.is(">") && !self.eat(",")? {
+                // After something that looks like another parameter, a comma was left out;
+                // otherwise the list was never closed.
+                let closer = match &self.tok.tok {
+                    Tok::Punct("=" | "(") => true,
+                    Tok::Ident(w) => matches!(w.as_str(), "type" | "enum" | "interface" | "implements") || w == "class",
+                    _ => false,
+                };
+                return self.type_unexpected(if closer { "the token `>`" } else { "the token `,`" });
             }
         }
         if params.is_empty() {
-            return self.error("Expected at least one type parameter.", start);
+            self.complain("Expected at least one type parameter.", start)?;
         }
         self.expect(">")?;
         self.no_anon_fn_type = saved;
@@ -1640,7 +1754,7 @@ impl<'a> Parser<'a> {
                 let param = self.parse_ident_name()?;
                 let type_annotation = if self.eat_kw("is")? { Some(Box::new(self.parse_type()?)) } else { None };
                 if kind.as_deref() == Some("implies") && type_annotation.is_none() {
-                    return self.error("Expected `is` in `implies` predicate", self.tok.start);
+                    return self.type_unexpected("the token `is`");
                 }
                 return Ok(
                     self.node(start, Kind::TypePredicate { parameter_name: Box::new(param), type_annotation, kind })
@@ -1758,7 +1872,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.next()?;
-        let renders_type = self.parse_renders_type_public()?;
+        let renders_type = self.render_annotation()?;
         Ok(self.node(start, Kind::ComponentTypeAnnotation { params, rest, renders_type, type_parameters: tp }))
     }
 
@@ -1829,4 +1943,9 @@ impl<'a> Parser<'a> {
         self.prev_end = end;
         Ok(Node::new(Kind::TemplateLiteralTypeAnnotation { quasis, types }, start, end))
     }
+}
+
+/// Flow reads `A.` with no name after it as a mistyped indexed access.
+fn indexed_access_error(dot: usize) -> ParseError {
+    ParseError::new("Invalid indexed access. Indexed access uses bracket notation. Use the format `T[K]`.", dot)
 }

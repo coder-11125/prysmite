@@ -30,6 +30,8 @@ node comments-diff.js /tmp/prysmite-fixtures.txt
 # few known places (extra fields like `literalType`, a handful of range quirks).
 echo "== fixtures with recorded Flow trees (comment types on)"
 TOP=8 node astdiff.js /tmp/prysmite-fixtures.txt --trees --ranges | head -20 || true
+echo "== first error message and position vs flow-parser (informational)"
+node errors-cmp.js /tmp/prysmite-fixtures.txt --show 5 || true
 echo "== Flow's own parser, run live with each fixture's options (needs oracle/build.sh)"
 ORACLE="${ORACLE:-/tmp/prysmite-oracle/target/release/oracle}"
 if [ ! -x "$ORACLE" ]; then ./oracle/build.sh "$FLOW_REPO" "$(dirname "$(dirname "$(dirname "$ORACLE")")")" >/dev/null; fi

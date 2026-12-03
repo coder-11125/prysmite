@@ -26,6 +26,8 @@ function cliFlags(file) {
   if (ex.components === false) flags.push('--no-components');
   if (ex.esproposal_decorators === false) flags.push('--no-decorators');
   if (ex.enums === false) flags.push('--no-enums');
+  if (ex.pattern_matching === false) flags.push('--no-match');
+  if (ex.records === false) flags.push('--no-records');
   if (ex.oxc_type_feature_parser_rules) flags.push('--oxc-type-rules');
   return flags;
 }

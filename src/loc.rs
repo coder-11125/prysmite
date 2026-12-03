@@ -69,6 +69,20 @@ pub fn add_locations(json: &mut Value, src: &str) {
     walk(json, src, &index);
 }
 
+/// The byte offset of a zero-based line and UTF-16 column, clamped to the end of that line.
+pub fn offset(src: &str, line: usize, column: usize) -> usize {
+    let index = Index::new(src);
+    let Some(&start) = index.starts.get(line) else { return src.len() };
+    let mut units = 0;
+    for (i, c) in src[start..].char_indices() {
+        if units >= column || matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+            return start + i;
+        }
+        units += c.len_utf16();
+    }
+    src.len()
+}
+
 /// Zero-based line and UTF-16 column of a byte offset (the position model of the Language Server
 /// Protocol).
 pub fn position(src: &str, offset: usize) -> (usize, usize) {

@@ -78,6 +78,57 @@ fn queries() {
 }
 
 #[test]
+fn query_descendant_selectors() {
+    let v = json("function f(){ if (x) { return 1; } }\nreturn_(2);");
+    let count = |sel: &str| analysis::query(&v, sel).unwrap().len();
+    assert_eq!(count("FunctionDeclaration ReturnStatement"), 1);
+    assert_eq!(count("FunctionDeclaration > ReturnStatement"), 0);
+    assert_eq!(count("FunctionDeclaration Literal"), 1);
+    assert_eq!(count("Program   IfStatement\n\tLiteral"), 1);
+    // Mixed combinators: the nearest `BlockStatement` is not the one that satisfies `>`.
+    assert_eq!(count("FunctionDeclaration > BlockStatement ReturnStatement"), 1);
+    assert_eq!(count("IfStatement > BlockStatement > ReturnStatement"), 1);
+    assert_eq!(count("ReturnStatement FunctionDeclaration"), 0);
+    // Spaces around `,` and `>`, and inside filters, are not combinators.
+    assert_eq!(count("Identifier , Literal"), count("Identifier,Literal"));
+    assert_eq!(count("ReturnStatement>Literal"), 1);
+    assert_eq!(count("Literal[ value = 1 ]"), 1);
+    let s = json("a = 'x > y [z]';");
+    assert_eq!(analysis::query(&s, "Literal[value=\"x > y [z]\"]").unwrap().len(), 1);
+    assert_eq!(count("FunctionDeclaration *[value=1]"), 1);
+}
+
+#[test]
+fn query_rejects_malformed_selectors() {
+    let v = json("f(1);");
+    for sel in ["", "  ", "A >", "> A", "A > > B", "A,", ",A", "A,,B", "A + B", "A ~ B", ":not(A)", "A[x=1]B", "A]"] {
+        assert!(analysis::query(&v, sel).is_err(), "{sel:?} should be rejected");
+    }
+}
+
+#[test]
+fn scope_knows_declared_variables() {
+    for src in [
+        "declare var d: number; d;",
+        "declare let d: number; d;",
+        "declare const d: number; export default d;",
+        "declare var d: number, e: string; d; e;",
+        "f(); declare var f: () => void;",
+        "{ declare var d: number; } d;",
+    ] {
+        let s = analysis::scope(&json(src));
+        assert!(s["undeclared"].as_array().unwrap().is_empty(), "{src}: {s}");
+        assert!(s["unused"].as_array().unwrap().is_empty(), "{src}: {s}");
+    }
+    let s = analysis::scope(&json("declare namespace N { declare var y: number; } y;"));
+    assert!(s["undeclared"].as_array().unwrap().iter().any(|u| u["name"] == "y"), "{s}");
+    let s = analysis::scope(&json("declare export var d: number;"));
+    assert!(s["undeclared"].as_array().unwrap().is_empty() && s["unused"].as_array().unwrap().is_empty(), "{s}");
+    let s = analysis::scope(&json("declare const d: number;"));
+    assert_eq!(s["unused"][0]["name"], "d", "{s}");
+}
+
+#[test]
 fn scope_check() {
     let v = json(SAMPLE);
     let s = analysis::scope(&v);
@@ -338,7 +389,7 @@ fn language_server_publishes_every_diagnostic_and_symbols() {
     assert_eq!(code, 0);
     assert_eq!(replies[0]["result"]["capabilities"]["textDocumentSync"], 1);
     let diags = &replies[1]["params"]["diagnostics"];
-    assert_eq!(diags.as_array().unwrap().len(), 2);
+    assert_eq!(diags.as_array().unwrap().len(), 3);
     assert_eq!(diags[0]["range"]["start"], serde_json::json!({ "line": 1, "character": 8 }));
     assert_eq!(replies[2]["result"][0]["name"], "T");
     // Editing to valid code clears the diagnostics.
@@ -356,4 +407,253 @@ fn api_request_options() {
     assert!(Request::from_json(&serde_json::json!({ "nope": true })).is_err());
     let out = api::parse("a;", &Request::from_json(&serde_json::json!({ "loc": true })).unwrap());
     assert_eq!(out.ast.unwrap()["body"][0]["loc"]["start"]["line"], 1);
+}
+
+#[test]
+fn query_attributes_and_outputs() {
+    let src = "function a() {}\nfunction (x) {}\nasync function c(y) { return 1 }";
+    let src = &src.replace("\nfunction (x) {}", "\n(function (x) {});");
+    let v = json(src);
+    let count = |sel: &str| analysis::query(&v, sel).unwrap().len();
+    assert_eq!(count("FunctionDeclaration[id]"), 2);
+    assert_eq!(count("FunctionExpression[id]"), 0);
+    assert_eq!(count("FunctionDeclaration[params]"), 1);
+    assert_eq!(count("FunctionDeclaration[async]"), 1);
+    assert_eq!(count("FunctionDeclaration[ async ][id] > BlockStatement"), 1);
+    assert_eq!(count("FunctionDeclaration[nope]"), 0);
+    let found = analysis::query_source(&v, src, "ReturnStatement").unwrap();
+    assert_eq!(found[0]["source"], "return 1");
+    let nodes = analysis::query_nodes(&v, "ReturnStatement").unwrap();
+    assert_eq!(nodes[0]["argument"]["value"], 1);
+}
+
+/// `(unused as "name:kind:namespace", undeclared names)`.
+fn scope_of(src: &str) -> (Vec<String>, Vec<String>) {
+    let s = analysis::scope(&json(src));
+    let field = |u: &serde_json::Value, k: &str| u[k].as_str().unwrap().to_string();
+    (
+        s["unused"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| format!("{}:{}:{}", field(u, "name"), field(u, "kind"), field(u, "namespace")))
+            .collect(),
+        s["undeclared"].as_array().unwrap().iter().map(|u| field(u, "name")).collect(),
+    )
+}
+
+#[test]
+fn scope_separates_types_from_values() {
+    // The same name in both worlds is two bindings.
+    assert_eq!(scope_of("type Foo = number; const Foo = 1; export const y: Foo = 2;").0, ["Foo:const:value"]);
+    assert_eq!(scope_of("type Foo = number; const Foo = 1; export default Foo + 1;").0, ["Foo:type:type"]);
+    // `typeof` reaches a value from a type position.
+    assert!(scope_of("const x = 1; export type U = typeof x;").0.is_empty());
+    // A type alias is not a value, and a value is not a type.
+    assert_eq!(scope_of("type A = 1; export const b = A;").1, ["A"]);
+    assert_eq!(scope_of("const a = 1; export type B = a;").1, ["a"]);
+    // Classes, enums and value imports are both.
+    assert!(scope_of("class C {} export const c: C = null;").0.is_empty());
+    assert!(scope_of("enum E { A } export type T = E;").1.is_empty());
+    assert!(scope_of("import {C} from 'm'; export type T = C;").0.is_empty());
+    assert!(scope_of("import * as ns from 'm'; export type T = ns.A;").0.is_empty());
+    assert!(scope_of("type A = 1; export type {A};").0.is_empty());
+    // `[k]: T` may name a value (a computed property) or a type (an indexer).
+    assert_eq!(scope_of("const k = 'k'; export type O = {[k]: number};"), (vec![], vec![]));
+    assert_eq!(scope_of("type K = string; export type O = {[K]: number};"), (vec![], vec![]));
+}
+
+#[test]
+fn scope_reports_unused_type_imports_and_parameters() {
+    let (unused, _) = scope_of("import type {A, B} from 'm'; import {type C, d} from 'n'; export type U = B;");
+    assert_eq!(unused, ["A:type import:type", "C:type import:type", "d:import:both"]);
+    assert_eq!(scope_of("export function f<T, U>(x: T): T { return x; }").0, ["U:type parameter:type"]);
+    assert_eq!(scope_of("export type P<X> = number;").0, ["X:type parameter:type"]);
+    for used in [
+        "export class A<T> { x: T }",
+        "export interface I<T> { m(): T }",
+        "export opaque type O<T>: T = T;",
+        "export type F = <T>(x: T) => void;",
+        "export class B<T> { m<U>(a: U): T { return a; } }",
+        "export type _Q<_T> = 1;",
+    ] {
+        assert_eq!(scope_of(used), (vec![], vec![]), "{used}");
+    }
+}
+
+#[test]
+fn scope_has_no_false_reports_for_names_that_are_not_references() {
+    for src in [
+        "export enum E { A, B = 2 }",
+        "export type R<X> = X extends Array<infer U> ? U : X;",
+        "export type M<O> = {[K in keyof O]: O[K]};",
+        "export function f() { return import.meta.url; }",
+        "declare namespace N { declare var y: number; } N.y;",
+        "declare module 'm' { declare var z: number; declare type T = 1; }",
+    ] {
+        assert_eq!(scope_of(src), (vec![], vec![]), "{src}");
+    }
+}
+
+#[test]
+fn scope_is_careful_around_eval_and_with() {
+    assert!(scope_of("export function g(a) { let b; eval(a); }").0.is_empty());
+    // `eval` can't see into sibling scopes.
+    assert_eq!(scope_of("export function g() { let b; } eval('1');").0, ["b:let:value"]);
+    let v = {
+        let opts = ParseOptions { early_errors: false, ..ParseOptions::default() };
+        prysmite::to_json(&parse_with("export function h(o) { with (o) { foo(); } bar(); }", &opts).unwrap())
+    };
+    let names: Vec<String> = analysis::resolve(&v).undeclared.into_keys().collect();
+    assert_eq!(names, ["bar"]);
+}
+
+#[test]
+fn resolve_lists_references() {
+    let src = "const a = 1; a; export function f(a) { return a; }";
+    let r = analysis::resolve(&json(src));
+    let counts: Vec<(&str, usize)> = r.bindings.iter().map(|b| (b.kind, b.references.len())).collect();
+    assert_eq!(counts, [("const", 1), ("function", 0), ("parameter", 1)]);
+}
+
+#[test]
+fn language_server_navigates_within_a_file() {
+    let uri = "file:///a.js";
+    // The emoji takes two UTF-16 code units, which is what positions count.
+    let text = "type T = number;\nfunction f(x: T): T {\n  '\u{1F600}'; return x;\n}\n/*\n */\nf(1);\n";
+    let at = |id: u32, method: &str, line: u32, character: u32| {
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {
+            "textDocument": { "uri": uri }, "position": { "line": line, "character": character },
+            "context": { "includeDeclaration": true } } })
+    };
+    let (_, replies) = lsp_session(&[
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        serde_json::json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "text": text } } }),
+        at(2, "textDocument/definition", 2, 15),
+        at(3, "textDocument/references", 0, 5),
+        at(4, "textDocument/hover", 6, 0),
+        at(5, "textDocument/hover", 2, 15),
+        at(6, "textDocument/foldingRange", 0, 0),
+        at(7, "textDocument/semanticTokens/full", 0, 0),
+        at(8, "textDocument/definition", 0, 10),
+        serde_json::json!({ "jsonrpc": "2.0", "id": 9, "method": "shutdown" }),
+        serde_json::json!({ "jsonrpc": "2.0", "method": "exit" }),
+    ]);
+    let result = |id: u64| replies.iter().find(|r| r["id"] == id).unwrap()["result"].clone();
+    assert_eq!(result(1)["capabilities"]["definitionProvider"], true);
+    let start =
+        |v: &Value| (v["range"]["start"]["line"].as_u64().unwrap(), v["range"]["start"]["character"].as_u64().unwrap());
+    // `x` in `return x` jumps to the parameter.
+    assert_eq!(start(&result(2)[0]), (1, 11));
+    let uses: Vec<_> = result(3).as_array().unwrap().iter().map(start).collect();
+    assert_eq!(uses, [(0, 5), (1, 14), (1, 18)]);
+    assert!(result(4)["contents"]["value"].as_str().unwrap().contains("(function) function f(x: T): T"));
+    assert!(result(5)["contents"]["value"].as_str().unwrap().contains("(parameter) x: T"));
+    assert_eq!(result(6), serde_json::json!([{ "startLine": 1, "endLine": 2 }, { "startLine": 4, "endLine": 5 }]));
+    let data: Vec<u64> = result(7)["data"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).collect();
+    // The first token is `T` on line 0, column 5, one unit long, a type.
+    assert_eq!(data[..5], [0, 5, 1, 1, 0]);
+    assert_eq!(data.len() % 5, 0);
+    // Nothing is declared by `number`.
+    assert_eq!(result(8), serde_json::json!([]));
+}
+
+fn lowered(src: &str) -> prysmite::lower::Lowered {
+    let r = prysmite::lower::lower(src, &json(src), "in.js");
+    assert_eq!(r.code.matches('\n').count(), src.matches('\n').count(), "lines must be kept: {}", r.code);
+    if r.unsupported.is_empty() {
+        let opts = ParseOptions { types: false, enums: false, components: false, ..ParseOptions::default() };
+        parse_with(&r.code, &opts).unwrap_or_else(|e| panic!("{:?} is not plain JS: {}", r.code, e.message));
+    }
+    r
+}
+
+/// The output with runs of blanks collapsed, to compare shapes rather than layout.
+fn squeezed(src: &str) -> String {
+    let r = lowered(src);
+    assert!(r.unsupported.is_empty(), "{:?}", r.unsupported);
+    r.code.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn lower_hooks_components_and_enums() {
+    assert_eq!(squeezed("export hook useA<T>(x: T): T { return x }"), "export function useA (x ) { return x }");
+    assert_eq!(
+        squeezed("component /* c ( */ A<T>(a: T, 'b-c' as d: string = 'x', e as {f}: O, ...g: G,) renders B {}"),
+        "function /* c ( */ A ({a , 'b-c': d = 'x', e: {f} , ...g }) {}"
+    );
+    assert_eq!(squeezed("export default component A() {}"), "export default function A() {}");
+    assert_eq!(squeezed("enum E {A, B}"), "const E = require('flow-enums-runtime').Mirrored(['A', 'B']);");
+    assert_eq!(
+        squeezed("export enum N {X = 1, Y = -2}"),
+        "export const N = require('flow-enums-runtime')({X: 1, Y: -2});"
+    );
+    assert_eq!(
+        squeezed("export default enum S of symbol {Q}"),
+        "const S = require('flow-enums-runtime')({Q: Symbol('Q')}); export default S;"
+    );
+    assert_eq!(squeezed("enum E {'a b'}"), "const E = require('flow-enums-runtime').Mirrored(['a b']);");
+    assert_eq!(squeezed("enum E {}"), "const E = require('flow-enums-runtime')({});");
+    // Enums inside components lower too.
+    assert!(squeezed("component A(x: number) { enum E {B} return E.B + x }").contains("Mirrored(['B'])"));
+}
+
+#[test]
+fn lower_components_with_ref_and_destructured_rest() {
+    assert_eq!(squeezed("component A(ref: R, a: number) {}"), "const A = React.forwardRef(function A({ a }, ref) {});");
+    assert_eq!(
+        squeezed("component A(a: number, ref: R,) {}"),
+        "const A = React.forwardRef(function A({a ,}, ref) {});"
+    );
+    assert_eq!(squeezed("component A(ref: R) {}"), "const A = React.forwardRef(function A(_props, ref ) {});");
+    assert_eq!(
+        squeezed("export default component A(ref: R) {}"),
+        "export default React.forwardRef(function A(_props, ref ) {});"
+    );
+    assert_eq!(squeezed("component A(...{b, c}: P) {}"), "function A( {b, c} ) {}");
+    assert_eq!(
+        squeezed("component A(x: number, ...{b}: P) { return b }"),
+        "function A({x , ...$rest}) { const {b} = $rest; return b }"
+    );
+    assert_eq!(squeezed("component A(ref: R, ...{b}: P) {}"), "const A = React.forwardRef(function A( {b} , ref) {});");
+}
+
+#[test]
+fn lower_match_expressions_and_statements() {
+    let e = squeezed("const a = match (x) { 1 | 2 => 'a', {k: const v} if (v > 1) => v, _ => 0 };");
+    assert!(e.starts_with("const a = (() => { const $m = x;"), "{e}");
+    assert!(e.contains("if (($m === 1 || $m === 2)) { return ( 'a'); }"), "{e}");
+    assert!(e.contains(
+        "if (typeof $m === \"object\" && $m !== null && \"k\" in $m) { const v = $m.k; if (v > 1) { return ( v); } }"
+    ));
+    assert!(e.ends_with("})();"), "{e}");
+    let s = squeezed("match (x) { [const a, ...const r] => { f(a, r); } _ => { g(); } }");
+    assert!(s.starts_with("$match1: { const $m = x;"), "{s}");
+    assert!(s.contains("Array.isArray($m) && $m.length >= 1"), "{s}");
+    assert!(s.contains("const a = $m[0]; const r = $m.slice(1); { f(a, r); } break $match1; }"), "{s}");
+    // Nested matches get their own labels and are lowered too.
+    let n = squeezed("match (a) { _ => { match (b) { _ => {} } } }");
+    assert!(n.contains("$match1:") && n.contains("$match2:"), "{n}");
+}
+
+#[test]
+fn lower_records() {
+    assert_eq!(
+        squeezed("record R { a: number, b: string = 'x', static c: number = 1 }"),
+        "class R {constructor(p) { this.a = p.a; this.b = p.b === undefined ? ('x') : p.b; Object.freeze(this); } static c = 1; }"
+    );
+    assert_eq!(squeezed("const r = R<T> {a: 1, ...o};"), "const r = new R ({a: 1, ...o});");
+    // A default that still needs type erasure is reported rather than copied.
+    let r = lowered("record R { a: number = (x: any) }");
+    assert_eq!(r.unsupported.len(), 1, "{}", r.code);
+}
+
+#[test]
+fn lower_writes_a_source_map() {
+    let r = lowered("hook useA(x: number) {}\n");
+    assert_eq!(r.source_map["version"], 3);
+    assert_eq!(r.source_map["sources"][0], "in.js");
+    // Starts at (0,0) -> (0,0); one generated line has segments.
+    assert!(r.source_map["mappings"].as_str().unwrap().starts_with("AAAA,"));
 }

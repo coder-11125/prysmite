@@ -40,7 +40,11 @@ fn collect(v: &Value, depth: usize, out: &mut Vec<N>, is_root: bool, parent: Opt
                 let start = m["start"].as_u64().unwrap() as usize;
                 let rest = src.get(start..).unwrap_or("");
                 let own_keyword = rest.starts_with("function") || rest.starts_with("async");
-                let lr = left_recursive(&kind)
+                // A getter, setter or `async` method starts at its keyword, not at its key.
+                let keyword_property = kind == "Property"
+                    && m.get("key").and_then(|k| num(k, "start")).is_some_and(|k| k != start)
+                    && m.get("computed") != Some(&Value::Bool(true));
+                let lr = (left_recursive(&kind) && !keyword_property)
                     || (kind == "UpdateExpression" && m.get("prefix") == Some(&Value::Bool(false)))
                     // `x => y`: the parameter comes first; a method's function starts at `(` or `<`.
                     || (kind == "ArrowFunctionExpression"
@@ -123,10 +127,21 @@ fn left_recursive(kind: &str) -> bool {
             | "GenericTypeAnnotation"
             | "TemplateElement"
             | "PropertyDefinition"
+            | "LabeledStatement"
+            | "MetaProperty"
             | "ObjectTypeProperty"
             | "OptionalIndexedAccessType"
+            | "InterfaceExtends"
+            | "ClassImplements"
+            | "DeclareClassExtends"
+            | "EnumDefaultedMember"
             | "IndexedAccessType"
             | "ArrayTypeAnnotation"
+            | "FunctionTypeParam"
+            | "AssignmentPattern"
+            | "ImportSpecifier"
+            | "EnumNumberMember"
+            | "EnumBooleanMember"
     )
 }
 
@@ -149,7 +164,6 @@ fn takes_internal(kind: &str) -> bool {
             | "ObjectTypeAnnotation"
             | "TypeParameterDeclaration"
             | "TypeParameterInstantiation"
-            | "ClassBody"
             | "TupleTypeAnnotation"
             | "SwitchStatement"
     )
@@ -175,9 +189,23 @@ fn header_owner(nodes: &[N], c: (usize, usize)) -> Option<usize> {
     (first_child >= c.1).then_some(e)
 }
 
+/// Statements whose head is `keyword (expr)` followed by a body.
+fn is_header_statement(kind: &str) -> bool {
+    matches!(
+        kind,
+        "WhileStatement"
+            | "WithStatement"
+            | "IfStatement"
+            | "SwitchStatement"
+            | "ForStatement"
+            | "ForInStatement"
+            | "ForOfStatement"
+    )
+}
+
 /// Statements and declarations take back the comments beyond their own line.
 fn statement_like(kind: &str) -> bool {
-    (kind.ends_with("Statement") && kind != "BlockStatement")
+    (kind.ends_with("Statement") && !matches!(kind, "BlockStatement" | "MatchStatement"))
         || (kind.ends_with("Declaration") && kind != "TypeParameterDeclaration")
         || matches!(kind, "TypeAlias" | "OpaqueType" | "InterfaceDeclaration" | "SwitchCase")
 }
@@ -265,7 +293,8 @@ pub fn intern_comments(json: &mut Value, src: &str) {
     let mut program_lead: Vec<usize> = Vec::new();
     let mut trail: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     // Program comments: up to the last `@flow`, else a leading `/** ... */`.
-    let first_token = skip_fwd(0);
+    // A `#!` line is not a token: the docblock after it still belongs to the program.
+    let first_token = skip_fwd(if src.starts_with("#!") { src.find('\n').unwrap_or(src.len()) } else { 0 });
     let before: Vec<usize> = (0..ranges.len()).filter(|&i| ranges[i].1 <= first_token).collect();
     let last_flow = before.iter().rev().find(|&&i| comments[i]["value"].as_str().is_some_and(|v| v.contains("@flow")));
     let n_prog = match last_flow {
@@ -289,10 +318,19 @@ pub fn intern_comments(json: &mut Value, src: &str) {
         // Nodes ending at the previous token (innermost first), looking through closing parens.
         let mut a_eff = a;
         let mut chain: Vec<usize> = Vec::new();
+        let mut paren_stmt_hit = false;
         loop {
             if let Some(v) = by_end.get(&a_eff) {
-                chain = v.clone();
-                break;
+                // `(x = 1) /* c */`: the expression statement ends at the `)`, but the comment trails the expression.
+                let paren_stmt = a_eff == a
+                    && a > 0
+                    && b[a - 1] == b')'
+                    && v.iter().all(|&i| matches!(nodes[i].kind.as_str(), "ExpressionStatement" | "Decorator"));
+                if !paren_stmt {
+                    chain = v.clone();
+                    break;
+                }
+                paren_stmt_hit = true;
             }
             if a_eff > 0 && b[a_eff - 1] == b')' {
                 a_eff = skip_back(a_eff - 1);
@@ -300,10 +338,74 @@ pub fn intern_comments(json: &mut Value, src: &str) {
                 break;
             }
         }
+        chain.retain(|&i| nodes[i].kind != "TemplateElement");
+        // `while (x) /* c */ {}`: the `)` belongs to the statement header, so what follows it leads the body.
+        if a_eff != a
+            && chain.first().and_then(|&i| nodes[i].parent).is_some_and(|p| {
+                is_header_statement(&nodes[p].kind)
+                    && nodes[p].start < a_eff
+                    && (0..nodes.len()).any(|j| nodes[j].parent == Some(p) && nodes[j].start == nx)
+            })
+        {
+            // Flow drops the comments around a `switch` header.
+            if chain.first().and_then(|&i| nodes[i].parent).is_some_and(|p| nodes[p].kind == "SwitchStatement") {
+                continue;
+            }
+            chain.clear();
+            a_eff = a;
+        }
+        // `while /* c */ (x)`: between the keyword and its `(` the statement takes the comment.
+        if nx < b.len() && b[nx] == b'(' {
+            let owner = by_start.values().flatten().copied().find(|&i| {
+                is_header_statement(&nodes[i].kind)
+                    && src
+                        .get(nodes[i].start..a)
+                        .is_some_and(|k| matches!(k.trim(), "while" | "with" | "if" | "switch" | "for"))
+            });
+            if let Some(o) = owner {
+                if nodes[o].kind != "SwitchStatement" {
+                    lead[o].extend(&g);
+                }
+                continue;
+            }
+        }
+        if chain.iter().any(|&i| nodes[i].kind == "JSXElement") {
+            chain.retain(|&i| nodes[i].kind != "JSXOpeningElement");
+        }
         chain.sort_by_key(|&i| std::cmp::Reverse((nodes[i].depth, i)));
         if a_eff != a {
             // `(a + b) /* c */`: the comment follows the parenthesized expression as a whole.
             chain.reverse();
+        }
+        // `enum Foo /* c */ {`, `declare class A extends B /* c */ {`: comments after the name trail it.
+        if let Some(&id) = chain.first() {
+            let named_decl = nodes[id].kind == "Identifier"
+                && nodes[id].end == a
+                && nodes[id].parent.is_some_and(|p| {
+                    nodes[p].kind == "EnumDeclaration"
+                        && (0..nodes.len())
+                            .filter(|&j| nodes[j].parent == Some(p))
+                            .all(|j| nodes[j].start >= nodes[id].start)
+                });
+            let before_body = nx < b.len()
+                && b[nx] == b'{'
+                && (0..nodes.len()).any(|j| {
+                    nodes[j].start == nx
+                        && matches!(nodes[j].kind.as_str(), "ObjectTypeAnnotation")
+                        && nodes[j].parent.is_some_and(|p| {
+                            matches!(
+                                nodes[p].kind.as_str(),
+                                "DeclareClass" | "DeclareInterface" | "InterfaceDeclaration"
+                            )
+                        })
+                });
+            let in_extends = nodes[id].parent.is_some_and(|p| {
+                matches!(nodes[p].kind.as_str(), "DeclareClassExtends" | "InterfaceExtends" | "ClassImplements")
+            });
+            if (named_decl || (before_body && in_extends)) && nodes[id].kind == "Identifier" {
+                trail[id].extend(&g);
+                continue;
+            }
         }
         let eof = nx >= b.len();
         let closer = !eof && matches!(b[nx], b'}' | b']' | b')');
@@ -317,35 +419,127 @@ pub fn intern_comments(json: &mut Value, src: &str) {
             next_line_start(a)
         };
         let mut remaining: Vec<usize> = g.clone();
+        if a > 0 && b[a - 1] == b')' && nx < b.len() && b[nx] == b':' {
+            let owner = (0..nodes.len())
+                .filter(|&i| nodes[i].start < a && nx < nodes[i].end && nodes[i].kind == "FunctionExpression")
+                .max_by_key(|&i| nodes[i].depth);
+            if let Some(p) = owner {
+                trail[p].extend(&remaining);
+                continue;
+            }
+        }
         // `a, // note`: comments after a comma on its line trail the element before the comma.
         if a > 0 && b[a - 1] == b',' && (eof || closer || !same_line_next) {
             let elem_end = skip_back(a - 1);
             if let Some(mut v) = by_end.get(&elem_end).cloned() {
-                v.sort_by_key(|&i| std::cmp::Reverse((nodes[i].depth, i)));
-                let take: Vec<usize> = g.iter().copied().filter(|&ci| line_of(ranges[ci].0) == line_of(a)).collect();
-                if !take.is_empty() {
-                    trail[v[0]].extend(&take);
-                    remaining.retain(|c| !take.contains(c));
+                if v.iter().any(|&i| nodes[i].kind == "JSXElement") {
+                    v.retain(|&i| nodes[i].kind != "JSXOpeningElement");
                 }
+                v.sort_by_key(|&i| std::cmp::Reverse((nodes[i].depth, i)));
+                // `f(a, /* c */)`: a block comment before a closer is internal to the call, not the last element's.
+                let take: Vec<usize> = g
+                    .iter()
+                    .copied()
+                    .filter(|&ci| line_of(ranges[ci].0) == line_of(a) && !(closer && comments[ci]["type"] == "Block"))
+                    .collect();
+                if !take.is_empty() {
+                    // `get foo() {}, // c`: Flow attaches nothing after a method's body.
+                    let method_body = nodes[v[0]].kind == "BlockStatement"
+                        && nodes[v[0]].parent.is_some_and(|f| {
+                            nodes[f].kind == "FunctionExpression"
+                                && nodes[f].parent.is_some_and(|p| nodes[p].kind == "Property")
+                        });
+                    // It leads the next property (or trails the object when none follows).
+                    if !method_body {
+                        trail[v[0]].extend(&take);
+                        remaining.retain(|c| !take.contains(c));
+                    }
+                }
+            }
+        }
+        // `} // note \n else ...`: comments before `else` lead the alternate.
+        if nx + 4 <= b.len() && &b[nx..nx + 4] == b"else" && a > 0 && b[a - 1] == b'}' {
+            let alt = (0..nodes.len())
+                .filter(|&i| nodes[i].kind == "IfStatement" && nodes[i].start < a && a < nodes[i].end)
+                .max_by_key(|&i| nodes[i].depth)
+                .and_then(|f| {
+                    (0..nodes.len())
+                        .filter(|&j| nodes[j].parent == Some(f) && nodes[j].start >= nx + 4)
+                        .min_by_key(|&j| nodes[j].start)
+                });
+            if let Some(t) = alt {
+                // Comments on the line of the `}` still trail the consequent.
+                let own: Vec<usize> = remaining
+                    .iter()
+                    .copied()
+                    .filter(|&ci| same_line_next || line_of(ranges[ci].0) != line_of(a))
+                    .collect();
+                if !own.is_empty() {
+                    lead[t].extend(&own);
+                    remaining.retain(|c| !own.contains(c));
+                    if remaining.is_empty() {
+                        continue;
+                    }
+                }
+            }
+        }
+        // `case x: // note`: a same-line comment after the colon trails the whole case.
+        if a > 0 && b[a - 1] == b':' && !same_line_next && !eof {
+            let owner = (0..nodes.len())
+                .filter(|&i| nodes[i].kind == "SwitchCase" && nodes[i].start < a && a <= nodes[i].end)
+                .max_by_key(|&i| nodes[i].depth);
+            if let Some(p) = owner {
+                let take: Vec<usize> =
+                    remaining.iter().copied().filter(|&ci| line_of(ranges[ci].0) == line_of(a)).collect();
+                if !take.is_empty() {
+                    trail[p].extend(&take);
+                    remaining.retain(|c| !take.contains(c));
+                    if remaining.is_empty() {
+                        continue;
+                    }
+                }
+            }
+        }
+        // A `match` case includes its comma: what follows the comma on later lines trails the case.
+        if a > 0 && b[a - 1] == b',' && !same_line_next && !remaining.is_empty() {
+            if let Some(&case) =
+                by_end.get(&a).and_then(|v| v.iter().find(|&&i| nodes[i].kind == "MatchExpressionCase"))
+            {
+                trail[case].extend(&remaining);
+                continue;
             }
         }
         if !chain.is_empty() && a > 0 {
             let inner = chain[0];
             // Statements, and the first child of a call/member chain, only keep comments on their
             // own line; the rest leads whatever follows.
-            let strict = chain.iter().any(|&i| statement_like(&nodes[i].kind))
-                || by_start.contains_key(&nx)
-                || (nx < b.len() && b[nx] == b'(')
-                || by_start.get(&nodes[inner].start).into_iter().flatten().any(|&p| {
-                    nodes[p].end > a
-                        && nodes[p].depth < nodes[inner].depth
-                        && matches!(
-                            nodes[p].kind.as_str(),
-                            "CallExpression" | "MemberExpression" | "TaggedTemplateExpression" | "ChainExpression"
-                        )
-                });
-            let take: Vec<usize> =
-                g.iter().copied().filter(|&ci| !strict || a_eff != a || ranges[ci].0 < boundary).collect();
+            // `x /* c */ .y`: the object keeps comments before the dot.
+            let dot_next = nx < b.len()
+                && (b[nx] == b'.' || (b[nx] == b'[' && !by_start.contains_key(&nx)) || b[nx..].starts_with(b"?."));
+            // Flow's `match` statement never takes its trailing comments back.
+            let strict = !dot_next
+                && !chain.iter().any(|&i| nodes[i].kind == "MatchStatement")
+                && (chain.iter().any(|&i| {
+                    // `for (let x /* c */ of y)`: the declaration is not a statement of its own.
+                    statement_like(&nodes[i].kind)
+                        && !nodes[i].parent.is_some_and(|p| {
+                            matches!(nodes[p].kind.as_str(), "ForStatement" | "ForInStatement" | "ForOfStatement")
+                        })
+                }) || by_start.contains_key(&nx)
+                    || (nx < b.len() && b[nx] == b'(')
+                    || by_start.get(&nodes[inner].start).into_iter().flatten().any(|&p| {
+                        nodes[p].end > a
+                            && nodes[p].depth < nodes[inner].depth
+                            && matches!(
+                                nodes[p].kind.as_str(),
+                                "CallExpression" | "MemberExpression" | "TaggedTemplateExpression" | "ChainExpression"
+                            )
+                    }));
+            let take: Vec<usize> = remaining
+                .iter()
+                .copied()
+                .filter(|&ci| !strict || (a_eff != a && !paren_stmt_hit) || ranges[ci].0 < boundary)
+                .collect();
             if !take.is_empty() {
                 trail[inner].extend(&take);
                 remaining.retain(|c| !take.contains(c));
@@ -355,6 +549,33 @@ pub fn intern_comments(json: &mut Value, src: &str) {
             continue;
         }
         remaining.sort();
+        // `f /* c */ (args)`: between the callee (or its type arguments) and `(` the call takes the comment;
+        // a function takes what lies between its name (or `function`) and its parameters.
+        if nx < b.len() && b[nx] == b'(' {
+            let call = (0..nodes.len())
+                .filter(|&i| {
+                    matches!(
+                        nodes[i].kind.as_str(),
+                        "CallExpression"
+                            | "NewExpression"
+                            | "FunctionDeclaration"
+                            | "FunctionExpression"
+                            | "FunctionTypeAnnotation"
+                    ) && (nodes[i].start < a
+                        || (nodes[i].start == nx
+                            && nodes[i]
+                                .parent
+                                .is_some_and(|p| matches!(nodes[p].kind.as_str(), "Property" | "MethodDefinition"))))
+                        && nx < nodes[i].end
+                        && (0..nodes.len())
+                            .all(|j| nodes[j].parent != Some(i) || nodes[j].end <= a || nodes[j].start >= nx)
+                })
+                .max_by_key(|&i| nodes[i].depth);
+            if let Some(c) = call {
+                lead[c].extend(remaining);
+                continue;
+            }
+        }
         // Leading: outermost non-left-recursive node starting at the next token.
         let target;
         let mut paren = false;
@@ -390,7 +611,12 @@ pub fn intern_comments(json: &mut Value, src: &str) {
                 let c0 = ranges[remaining[0]];
                 let enc = (0..nodes.len())
                     .filter(|&i| nodes[i].start <= c0.0 && c0.1 <= nodes[i].end)
-                    .max_by_key(|&i| (nodes[i].depth, i));
+                    .max_by_key(|&i| (nodes[i].depth, i))
+                    // `{/* c */}`: the empty expression inside a JSX container is not a place for comments.
+                    .map(|e| match (nodes[e].kind.as_str(), nodes[e].parent) {
+                        ("JSXEmptyExpression", Some(p)) => p,
+                        _ => e,
+                    });
                 if let Some(e) = enc.filter(|&e| takes_internal(&nodes[e].kind)) {
                     trail[e].extend(remaining);
                 }
@@ -400,19 +626,75 @@ pub fn intern_comments(json: &mut Value, src: &str) {
     // Shorthand properties: key and value are the same source text; Flow gives both the comments.
     let mut twins: std::collections::HashMap<(usize, usize, usize), Vec<usize>> = std::collections::HashMap::new();
     for (i, n) in nodes.iter().enumerate() {
-        if let (Some(p), "Identifier") = (n.parent, n.kind.as_str()) {
+        if let (Some(mut p), "Identifier") = (n.parent, n.kind.as_str()) {
+            // `{ a = 0 }`: the key and the default's left side are twins too.
+            if nodes[p].kind == "AssignmentPattern" {
+                if let Some(gp) = nodes[p].parent.filter(|&g| nodes[g].kind == "Property") {
+                    p = gp;
+                }
+            }
             twins.entry((p, n.start, n.end)).or_default().push(i);
         }
     }
     for group in twins.values().filter(|g| g.len() > 1) {
-        let src_i = group.iter().copied().find(|&i| !lead[i].is_empty() || !trail[i].is_empty());
-        if let Some(si) = src_i {
-            for &j in group {
-                if j != si && lead[j].is_empty() && trail[j].is_empty() {
-                    lead[j] = lead[si].clone();
-                    trail[j] = trail[si].clone();
+        let mut l: Vec<usize> = group.iter().flat_map(|&i| lead[i].iter().copied()).collect();
+        let mut t: Vec<usize> = group.iter().flat_map(|&i| trail[i].iter().copied()).collect();
+        l.sort();
+        l.dedup();
+        t.sort();
+        t.dedup();
+        for &j in group {
+            lead[j] = l.clone();
+            trail[j] = t.clone();
+        }
+    }
+    // A `match` case and its pattern (and the literal inside it) start together and all lead.
+    for i in 0..nodes.len() {
+        if matches!(nodes[i].kind.as_str(), "MatchExpressionCase" | "MatchStatementCase") && !lead[i].is_empty() {
+            let mut cur = i;
+            while let Some(pat) =
+                (0..nodes.len()).find(|&j| nodes[j].parent == Some(cur) && nodes[j].start == nodes[i].start)
+            {
+                let wrapper = matches!(
+                    nodes[pat].kind.as_str(),
+                    "MatchLiteralPattern"
+                        | "MatchIdentifierPattern"
+                        | "MatchMemberPattern"
+                        | "MatchInstancePattern"
+                        | "MatchOrPattern"
+                );
+                if !wrapper && lead[pat].is_empty() {
+                    lead[pat] = lead[i].clone();
                 }
+                cur = pat;
             }
+        }
+    }
+    // A record property's, enum member's or component parameter's comments are also kept on its name.
+    for i in 0..nodes.len() {
+        if matches!(
+            nodes[i].kind.as_str(),
+            "RecordDeclarationProperty"
+                | "RecordDeclarationStaticProperty"
+                | "EnumBooleanMember"
+                | "EnumNumberMember"
+                | "EnumStringMember"
+                | "EnumBigIntMember"
+                | "ComponentParameter"
+        ) && !lead[i].is_empty()
+        {
+            for k in (0..nodes.len()).filter(|&j| {
+                nodes[j].parent == Some(i) && nodes[j].start == nodes[i].start && nodes[j].kind == "Identifier"
+            }) {
+                lead[k] = lead[i].clone();
+            }
+        }
+    }
+    // Flow never hangs comments on these wrappers.
+    for (i, n) in nodes.iter().enumerate() {
+        if matches!(n.kind.as_str(), "TypeAnnotation" | "TemplateElement") {
+            lead[i].clear();
+            trail[i].clear();
         }
     }
     let to_vals = |v: &Vec<Vec<usize>>| -> Vec<Vec<Value>> {

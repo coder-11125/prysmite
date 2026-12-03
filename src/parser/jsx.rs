@@ -26,6 +26,24 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The `>` that should be next isn't: name what is there instead.
+    fn jsx_expected_gt<T>(&mut self) -> PResult<T> {
+        let at = self.lx.pos.min(self.src.len());
+        let found = match self.src[at..].chars().next() {
+            None => "end of input".to_string(),
+            Some(c) => format!("token `{c}`"),
+        };
+        self.error(format!("Unexpected {found}, expected the token `>`"), at)
+    }
+
+    /// A tag name where one must be.
+    fn expected_jsx_name(&mut self) -> PResult<Node> {
+        if matches!(self.jsx_byte(), b'<' | 0) {
+            return self.jsx_expected_gt();
+        }
+        self.parse_jsx_name()
+    }
+
     /// Current token is `<`; parses a full element or fragment.
     pub(super) fn parse_jsx_element(&mut self) -> PResult<Node> {
         let start = self.tok.start;
@@ -38,6 +56,14 @@ impl<'a> Parser<'a> {
         let (node, end) = r?;
         self.reposition(end)?;
         self.prev_end = end;
+        // Two elements side by side would otherwise read as a comparison.
+        let next = self.src.as_bytes().get(self.tok.end).copied().unwrap_or(0);
+        if self.is("<") && (next.is_ascii_alphabetic() || next == b'>') {
+            return self.error(
+                "Unexpected token <. Remember, adjacent JSX elements must be wrapped in an enclosing parent tag",
+                self.tok.start,
+            );
+        }
         Ok(node)
     }
 
@@ -58,7 +84,13 @@ impl<'a> Parser<'a> {
             let opening = Node::new(Kind::JSXOpeningFragment, start, self.lx.pos);
             let (children, close_start) = self.parse_jsx_children()?;
             self.jsx_ws()?;
-            self.jsx_expect_byte(b'>', "`>` closing the fragment")?;
+            match self.jsx_byte() {
+                b'>' => self.lx.pos += 1,
+                b'<' | 0 => return self.jsx_expected_gt(),
+                _ => {
+                    return self.error("Expected corresponding JSX closing tag for JSX fragment", self.lx.pos);
+                }
+            }
             let end = self.lx.pos;
             let closing = Node::new(Kind::JSXClosingFragment, close_start, end);
             return Ok((
@@ -75,17 +107,19 @@ impl<'a> Parser<'a> {
             ));
         }
 
-        let name = self.parse_jsx_name()?;
+        let name = self.expected_jsx_name()?;
         // Explicit type arguments: `<Foo<string> prop={x} />`
         let mut type_arguments = None;
         self.jsx_ws()?;
-        if self.jsx_byte() == b'<' {
+        let closes = self.src[(self.lx.pos + 1).min(self.src.len())..].trim_start().starts_with('/');
+        if self.jsx_byte() == b'<' && self.opts.types && !closes {
             self.reposition(self.lx.pos)?;
             type_arguments = Some(Box::new(self.parse_type_args()?));
             self.lx.pos = self.prev_end;
         }
         let mut attributes = Vec::new();
         let mut self_closing = false;
+        let mut unclosed: Option<usize> = None;
         loop {
             self.jsx_ws()?;
             match self.jsx_byte() {
@@ -101,18 +135,31 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 b'{' => attributes.push(self.parse_jsx_spread_attribute()?),
-                0 => return self.error("Unterminated JSX element", start),
+                // An opening tag that never ends: report it and keep the element as far as it got.
+                0 | b'<' => {
+                    let at = self.lx.pos.min(self.src.len());
+                    let err = match self.jsx_expected_gt::<()>() {
+                        Err(e) => e,
+                        Ok(()) => unreachable!(),
+                    };
+                    self.tolerate(err)?;
+                    unclosed = Some(attributes.last().map_or(name.end, |a: &Node| a.end));
+                    self.lx.pos = at;
+                    break;
+                }
                 _ => attributes.push(self.parse_jsx_attribute()?),
             }
         }
-        let open_end = self.lx.pos;
+        let open_end = unclosed.unwrap_or(self.lx.pos);
+        let self_closing = self_closing && unclosed.is_none();
+        let name_start = name.start;
         let name_text = self.src[name.start..name.end].to_string();
         let opening = Node::new(
             Kind::JSXOpeningElement { name: Box::new(name), attributes, self_closing, type_arguments },
             start,
             open_end,
         );
-        if self_closing {
+        if self_closing || unclosed.is_some() {
             return Ok((
                 Node::new(
                     Kind::JSXElement { opening_element: Box::new(opening), closing_element: None, children: vec![] },
@@ -123,14 +170,31 @@ impl<'a> Parser<'a> {
             ));
         }
 
-        let (children, close_start) = self.parse_jsx_children()?;
+        self.jsx_open.push((name_text.clone(), name_start));
+        let children = self.parse_jsx_children();
+        self.jsx_open.pop();
+        let (children, close_start) = children?;
         self.jsx_ws()?;
-        let close_name = self.parse_jsx_name()?;
-        if self.src[close_name.start..close_name.end] != name_text {
-            return self.error(format!("Expected corresponding JSX closing tag for {}", name_text), close_name.start);
+        let mismatch = || format!("Expected corresponding JSX closing tag for {name_text}");
+        match self.jsx_byte() {
+            b'>' => return self.error(mismatch(), close_start),
+            b'<' | 0 => return self.jsx_expected_gt(),
+            _ => {}
         }
+        let close_name = self.parse_jsx_name()?;
         self.jsx_ws()?;
-        self.jsx_expect_byte(b'>', "`>` closing the tag")?;
+        if self.jsx_byte() != b'>' {
+            return self.jsx_expected_gt();
+        }
+        let closed = &self.src[close_name.start..close_name.end];
+        if closed != name_text {
+            // Closing an element further out means this one was never closed.
+            if self.jsx_open.iter().any(|(open, _)| open == closed) {
+                return self.error(format!("JSX element {name_text} has no corresponding closing tag."), name_start);
+            }
+            return self.error(mismatch(), close_name.start);
+        }
+        self.lx.pos += 1;
         let end = self.lx.pos;
         let closing = Node::new(Kind::JSXClosingElement { name: Box::new(close_name) }, close_start, end);
         Ok((
@@ -164,7 +228,7 @@ impl<'a> Parser<'a> {
                 children.push(Node::new(Kind::JSXText { value, raw }, ts, te));
             }
             match self.jsx_byte() {
-                0 => return self.error("Unterminated JSX contents", self.lx.pos),
+                0 => return self.error("Unexpected token ILLEGAL", self.lx.pos),
                 b'{' => children.push(self.parse_jsx_expr_container(true)?),
                 _ => {
                     // '<'

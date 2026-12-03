@@ -62,7 +62,7 @@ function tokenize(source, options) {
   return parse(source, { ...options, tokens: true }).tokens;
 }
 
-/** Run an analysis: 'imports' | 'types' | 'features' | 'scope' | 'query' (with a selector). */
+/** Run an analysis: 'imports' | 'types' | 'features' | 'scope' | 'query', 'query-source' or 'query-node' (with a selector). */
 function analyze(source, what, arg, options) {
   const r = call(load().analyze(String(source), what, arg == null ? '' : String(arg), opts(options)));
   if (r.diagnostics && r.diagnostics.length && r.result === undefined) throw new PrysmiteSyntaxError(r.diagnostics);

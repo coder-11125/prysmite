@@ -3,7 +3,7 @@
 // fixture's real options, and compares: accept/reject, first error message, first error position,
 // and (with --recover) the whole error list.
 const fs = require('fs'), cp = require('child_process'), path = require('path');
-const { fixtureOptions, cliFlags } = require('./opts');
+const { cliFlags } = require('./opts');
 const BIN = process.env.PRYSMITE_BIN || path.resolve(__dirname, '../../target/release/prysmite');
 const ORACLE = process.env.ORACLE || '/tmp/prysmite-oracle/target/release/oracle';
 const args = process.argv.slice(3);
@@ -21,13 +21,11 @@ function parseMine(stderr) {
 for (const f of files) {
   const optFile = f.replace(/\.js$/, '.options.json');
   const o = fs.existsSync(optFile) ? optFile : '';
-  const fo = fixtureOptions(f);
   const r = cp.spawnSync(ORACLE, o ? [f, o] : [f], { encoding: 'utf8', maxBuffer: 1 << 30 });
   if (r.status !== 0) continue; // oracle crashed (e.g. unsupported options)
   let tree; try { tree = JSON.parse(r.stdout); } catch (e) { continue; }
   const errs = (tree.errors || []).map((e) => ({ msg: e.message, line: e.loc.start.line, col: e.loc.start.column }));
   const flags = [...cliFlags(f), '--comment-types', '--es-extras'];
-  if (fo.pattern_matching === false || fo.records === false) continue;
   const m = cp.spawnSync(BIN, ['-c', ...(recover ? ['--recover'] : []), ...flags, f], { encoding: 'utf8', maxBuffer: 1 << 30 });
   c.total++;
   const mine = parseMine(m.stderr);

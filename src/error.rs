@@ -38,15 +38,11 @@ impl ParseError {
         let m = self.message.as_str();
         Some(if m.starts_with("Unexpected end of input") {
             "the file ends inside an unfinished construct; look for a missing `}`, `)` or `]`"
-        } else if m.contains("Unterminated string") {
-            "close the string with a matching quote; string literals cannot span lines"
-        } else if m.contains("Unterminated template") {
-            "close the template literal with a backtick"
-        } else if m.contains("Unterminated comment") {
-            "close the comment with `*/`"
+        } else if m == "Unexpected token ILLEGAL" {
+            "check for an unterminated string, template or comment, or a character that can't start a token"
         } else if m.contains("Unterminated JSX") || m.contains("closing tag") {
             "every JSX element needs a matching closing tag, or must be self-closing (`<a />`)"
-        } else if m.contains("Invalid assignment target") {
+        } else if m.contains("Invalid left-hand side in assignment") {
             "only variables, properties and destructuring patterns can be assigned to"
         } else if m.contains("Unexpected token `enum`") {
             "enums are off here; remove `--no-enums` / `\"enums\": false`"
